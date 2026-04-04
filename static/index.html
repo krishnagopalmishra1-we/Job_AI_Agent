@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Job Agent | AI Approval Inbox</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="sidebar">
+        <h1 class="logo">JOB<span>AGENT</span></h1>
+        
+        <div class="menu">
+            <button class="nav-btn active" data-target="inbox">Approval Inbox</button>
+            <button class="nav-btn" data-target="dashboard">Dashboard Metrics</button>
+            <button class="nav-btn" id="discoverBtn">Scan & Discover</button>
+            <button class="nav-btn" id="discoverNowBtn">Rescan Now (.env)</button>
+            <button class="nav-btn" id="refreshMetaBtn">Refresh Inbox Dates</button>
+        </div>
+
+        <div class="status-indicator" id="agent-status-bar">
+            <span class="dot" id="agent-status-dot"></span>
+            <span id="agent-status-text">Ready</span>
+        </div>
+    </div>
+
+    <div class="main-content">
+        <!-- INBOX PAGE -->
+        <div id="inbox" class="page active">
+            <header>
+                <h2>Pending Approvals</h2>
+                <p>Review the AI-generated applications before submission.</p>
+            </header>
+            
+            <div id="job-list" class="job-list">
+                <!-- Javascript will inject job cards here -->
+                <div class="loading">Loading queued jobs...</div>
+            </div>
+        </div>
+        
+        <!-- DASHBOARD PAGE -->
+        <div id="dashboard" class="page">
+            <header>
+                <h2>Live Configurations</h2>
+            </header>
+            
+            <div class="metrics-grid">
+                <div class="metric-card">
+                    <h3>Search Query</h3>
+                    <p id="conf-keywords">---</p>
+                </div>
+                <div class="metric-card">
+                    <h3>Location</h3>
+                    <p id="conf-location">---</p>
+                </div>
+                <div class="metric-card">
+                    <h3>Headless Mode</h3>
+                    <p id="conf-headless">---</p>
+                </div>
+            </div>
+            
+            <header style="margin-top: 40px;">
+                <h2>Today's Intel Statistics</h2>
+            </header>
+            <div class="metrics-grid">
+                <div class="metric-card" style="border-top: 3px solid var(--accent);">
+                    <h3>Total Jobs Scraped</h3>
+                    <p id="stat-scraped">0</p>
+                </div>
+                <div class="metric-card" style="border-top: 3px solid var(--danger);">
+                    <h3>Irrelevant (Filtered by AI)</h3>
+                    <p id="stat-filtered">0</p>
+                </div>
+                <div class="metric-card" style="border-top: 3px solid #f59e0b;">
+                    <h3>Waiting in Inbox</h3>
+                    <p id="stat-inbox">0</p>
+                </div>
+                <div class="metric-card" style="border-top: 3px solid var(--success);">
+                    <h3>Successfully Applied</h3>
+                    <p id="stat-applied">0</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- MODAL FOR JOB REVIEW -->
+    <div id="reviewModal" class="modal">
+        <div class="modal-content glass">
+            <div class="modal-header">
+                <div>
+                    <h2 id="modal-title">Job Title</h2>
+                    <p id="modal-company" class="subtitle">Company</p>
+                </div>
+                <div class="score-badge">Match: <span id="modal-score">0</span>%</div>
+            </div>
+            
+            <div class="split-view">
+                <div class="pane">
+                    <h3>Rationale</h3>
+                    <p id="modal-rationale" class="text-sm text-dim"></p>
+                    
+                    <h3 style="margin-top:20px;">Required Skills</h3>
+                    <p id="modal-reqs" class="text-sm"></p>
+                </div>
+                <div class="pane">
+                    <h3>AI Message Output</h3>
+                    <textarea id="modal-message" rows="8"></textarea>
+                    
+                    <h3 style="margin-top:20px;">Tailored Resume Segment</h3>
+                    <div id="modal-resume" class="resume-preview text-xs"></div>
+                    <div id="portal-resume-downloads" style="display:none; margin-top:14px;">
+                        <h3 style="margin-top:0;">Company Portal Resume Files</h3>
+                        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+                            <a id="downloadResumePdf" class="btn primary" href="#" download>Download PDF</a>
+                            <a id="downloadResumeDocx" class="btn secondary" href="#" download>Download DOCX</a>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="actions">
+                <button class="btn secondary" id="rejectBtn">Reject Application</button>
+                <div style="flex:1;"></div>
+                <button class="btn cancel" id="closeModalBtn">Cancel</button>
+                <button class="btn primary" id="approveBtn">Approve & Execute</button>
+            </div>
+
+            <div id="answerFormPanel" style="display:none; margin-top:18px; border-top:1px solid rgba(255,255,255,0.12); padding-top:16px;">
+                <h3 style="margin:0 0 8px 0;">Additional Information Needed</h3>
+                <p style="margin:0 0 12px 0; color:#9ca3af; font-size:0.92rem;">
+                    Fill these once and the agent will save them for future applications.
+                </p>
+                <div id="answerFormFields" style="display:grid; gap:10px;"></div>
+                <div style="display:flex; gap:10px; margin-top:14px;">
+                    <button class="btn secondary" id="saveAnswersBtn" type="button">Save Answers & Retry</button>
+                    <button class="btn cancel" id="cancelAnswersBtn" type="button">Hide</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/app.js"></script>
+</body>
+</html>
