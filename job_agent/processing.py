@@ -8,8 +8,10 @@ from .schemas import JobRecord
 
 
 def clean_description(text: str) -> str:
-    cleaned = re.sub(r"\s+", " ", text).strip()
-    cleaned = re.sub(r"[^\x20-\x7E]+", " ", cleaned)
+    # audit #19: keep Unicode (₹, accents, non-English); only collapse whitespace
+    # and strip control characters, so the AI scores the real description.
+    cleaned = re.sub(r"\s+", " ", text or "").strip()
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", cleaned)
     return cleaned[:8000]
 
 
@@ -31,6 +33,7 @@ def deduplicate_jobs(jobs: Iterable[JobRecord]) -> list[JobRecord]:
                 link=canonical_link,
                 is_easy_apply=job.is_easy_apply,
                 posted_time=job.posted_time,
+                location=getattr(job, "location", "") or "",
             )
         )
     return unique_jobs

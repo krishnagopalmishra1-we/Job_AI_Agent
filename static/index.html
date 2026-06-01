@@ -13,6 +13,8 @@
         
         <div class="menu">
             <button class="nav-btn active" data-target="inbox">Approval Inbox</button>
+            <button class="nav-btn" data-target="manual">Manual Queue <span id="manual-badge" class="nav-badge" style="display:none;">0</span></button>
+            <button class="nav-btn" data-target="applied">Applied &amp; Outcomes</button>
             <button class="nav-btn" data-target="dashboard">Dashboard Metrics</button>
             <button class="nav-btn" id="discoverBtn">Scan & Discover</button>
             <button class="nav-btn" id="discoverNowBtn">Rescan Now (.env)</button>
@@ -26,6 +28,9 @@
     </div>
 
     <div class="main-content">
+        <!-- SESSION EXPIRY ALERT (Bug 1) -->
+        <div id="session-alert" class="session-alert" style="display:none;"></div>
+
         <!-- INBOX PAGE -->
         <div id="inbox" class="page active">
             <header>
@@ -80,6 +85,36 @@
                     <h3>Successfully Applied</h3>
                     <p id="stat-applied">0</p>
                 </div>
+                <div class="metric-card" style="border-top: 3px solid #6366f1;">
+                    <h3>Manual Application Queue</h3>
+                    <p id="stat-manual">0</p>
+                </div>
+                <div class="metric-card" style="border-top: 3px solid #a855f7;">
+                    <h3>Positive Outcome Rate</h3>
+                    <p id="stat-success">0%</p>
+                </div>
+            </div>
+        </div>
+
+        <!-- APPLIED & OUTCOMES PAGE (audit #3) -->
+        <div id="applied" class="page">
+            <header>
+                <h2>Applied &amp; Outcomes</h2>
+                <p>Record what happened after each application. Positive outcomes feed back into future scoring.</p>
+            </header>
+            <div id="applied-list" class="job-list">
+                <div class="loading">Loading applied jobs...</div>
+            </div>
+        </div>
+
+        <!-- MANUAL APPLICATION QUEUE PAGE (Bug 3) -->
+        <div id="manual" class="page">
+            <header>
+                <h2>Manual Application Queue</h2>
+                <p>These roles apply on an external company portal. Open the portal, apply using the tailored resume, then mark them applied.</p>
+            </header>
+            <div id="manual-list" class="job-list">
+                <div class="loading">Loading manual application queue...</div>
             </div>
         </div>
     </div>

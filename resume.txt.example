@@ -1,0 +1,37 @@
+# DUMP YOUR RAW RESUME TEXT BELOW THIS LINE.
+# You do not need to format it nicely. The AI will read it to generate applications.
+#
+# IMPORTANT: copy this file to "resume.txt" and paste YOUR real resume there.
+#   - resume.txt is git-ignored on purpose, so your personal details
+#     (name, email, phone, employers) are NOT committed to this public repo.
+#   - The agent reads resume.txt locally; this .example file is just a template.
+# ----------------------------------------------------
+[Your Full Name]
+[Job Title / Headline]
+[City, Country] | [email@example.com] | [+CC phone number]
+[Key certifications | years of experience]
+
+PROFESSIONAL SUMMARY
+[2-4 sentence summary of who you are and your core strengths.]
+
+CORE COMPETENCIES
+[Skill / domain area]
+[Skill / domain area]
+[Tools and technologies]
+
+PROFESSIONAL EXPERIENCE
+[Job Title]
+[Company Name] | [Location] | [Start Date] - [End Date]
+-	[Achievement / responsibility bullet]
+-	[Achievement / responsibility bullet]
+
+[Job Title]
+[Company Name] | [Location] | [Start Date] - [End Date]
+-	[Achievement / responsibility bullet]
+
+CERTIFICATIONS
+[Certification Name] - [Issuing Body] - [Year]
+
+EDUCATION
+[Degree] - [Field]
+[Institution] | [University] | [Years]

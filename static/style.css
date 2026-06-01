@@ -290,3 +290,60 @@ textarea:focus {
     font-size: 22px;
     font-weight: 600;
 }
+
+/* Session expiry alert banner (Bug 1) */
+.session-alert {
+    background: rgba(239, 68, 68, 0.12);
+    border: 1px solid var(--danger);
+    color: #fecaca;
+    padding: 14px 18px;
+    border-radius: 10px;
+    margin-bottom: 24px;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.6;
+}
+
+/* Manual Queue nav badge */
+.nav-badge {
+    display: inline-block;
+    background: #6366f1;
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    border-radius: 10px;
+    padding: 1px 7px;
+    margin-left: 6px;
+}
+
+/* Manual Application Queue cards (Bug 3) */
+.manual-card {
+    cursor: default;
+}
+.manual-card:hover {
+    transform: none;
+    border-color: var(--border);
+}
+.manual-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 14px;
+}
+.manual-actions .btn {
+    font-size: 13px;
+    padding: 8px 12px;
+    text-decoration: none;
+    display: inline-block;
+}
+.btn.neutral {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+}
+.manual-path {
+    margin-top: 10px;
+    font-size: 11px;
+    color: var(--text-dim);
+    word-break: break-all;
+}

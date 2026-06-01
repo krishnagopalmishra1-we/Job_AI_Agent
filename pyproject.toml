@@ -5,14 +5,18 @@ description = "Production-grade AI job application agent with safety controls."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-  "openai>=1.30.0",
-  "playwright>=1.50.0",
-  "sqlalchemy>=2.0.0",
-  "pydantic>=2.7.0",
-  "python-dotenv>=1.0.0",
-  "tenacity>=8.2.0",
-  "reportlab>=4.2.0",
-  "python-docx>=1.1.2"
+  # Audit #20: bounded version pins (<next major) for reproducibility, and the
+  # previously-missing web-server deps (server.py imports fastapi + uvicorn).
+  "openai>=1.30,<3",
+  "playwright>=1.50,<2",
+  "sqlalchemy>=2.0,<2.1",
+  "pydantic>=2.7,<3",
+  "python-dotenv>=1.0,<2",
+  "tenacity>=8.2,<10",
+  "reportlab>=4.2,<5",
+  "python-docx>=1.1,<2",
+  "fastapi>=0.110,<1",
+  "uvicorn>=0.29,<1"
 ]
 
 [project.scripts]

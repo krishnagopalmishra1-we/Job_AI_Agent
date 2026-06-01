@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import random
+import re
 import urllib.parse
 from datetime import datetime
 
@@ -10,16 +11,12 @@ from playwright.async_api import async_playwright
 
 from ..config import settings, load_runtime_search_config
 from ..schemas import JobRecord
+from ..selectors import LINKEDIN as SEL, looks_like_challenge
+from ..session_manager import ensure_authenticated, prepare_platform_session, record_session_event
 from ..stealth import apply_stealth, random_user_agent, random_viewport
 from .base import JobScraper
 
 logger = logging.getLogger(__name__)
-
-CARD_SELECTORS = (
-    ".job-search-card, .base-card, "
-    ".jobs-search-results__list-item, "
-    ".job-card-container, [data-occludable-job-id]"
-)
 
 
 class LinkedInScraper(JobScraper):
@@ -42,10 +39,10 @@ class LinkedInScraper(JobScraper):
         )
 
         async with async_playwright() as p:
-            settings.playwright_profile_dir.mkdir(parents=True, exist_ok=True)
+            profile_dir = prepare_platform_session(self.source)
             viewport = random_viewport()
             context = await p.chromium.launch_persistent_context(
-                user_data_dir=str(settings.playwright_profile_dir),
+                user_data_dir=str(profile_dir),
                 headless=settings.run_headless,
                 user_agent=random_user_agent(),
                 viewport=viewport,
@@ -57,78 +54,103 @@ class LinkedInScraper(JobScraper):
                 ],
             )
             await apply_stealth(context)
+
+            # Bug 1: verify the LinkedIn session before scraping. On expiry, skip
+            # this platform — do not crash and do not return misleading results.
+            healthy, detail = await ensure_authenticated(context, self.source)
+            if not healthy:
+                logger.error("Skipping LinkedIn scrape — %s", detail)
+                await context.close()
+                return jobs
+
             page = context.pages[0] if context.pages else await context.new_page()
 
             for kw_batch in keyword_batches:
                 batch_query = " OR ".join(f'"{kw}"' for kw in kw_batch)
                 kw_enc = urllib.parse.quote(batch_query)
-                url = (
+                base_url = (
                     f"https://www.linkedin.com/jobs/search/?keywords={kw_enc}&location={location_enc}"
                     if location_enc
                     else f"https://www.linkedin.com/jobs/search/?keywords={kw_enc}"
                 )
-                logger.info("LinkedIn scanning batch %s → %s", kw_batch, url)
-                try:
-                    await page.goto(url, timeout=90000)
-                    await page.wait_for_timeout(random.randint(2000, 4000))
 
-                    for _ in range(3):
-                        await page.mouse.wheel(0, 800)
-                        await page.wait_for_timeout(random.randint(800, 1800))
+                # audit #8: paginate (LinkedIn uses &start=25,50,…) up to a cap.
+                for page_idx in range(max(settings.scrape_max_pages, 1)):
+                    start = page_idx * 25
+                    url = base_url + (f"&start={start}" if start else "")
+                    logger.info("LinkedIn batch %s page %d → %s", kw_batch, page_idx + 1, url)
+                    try:
+                        await page.goto(url, timeout=90000)
+                        await page.wait_for_timeout(random.randint(2000, 4000))
 
-                    cards = page.locator(CARD_SELECTORS)
-                    count = min(await cards.count(), 20)
-                    logger.info("LinkedIn found %d cards for batch %s", count, kw_batch)
+                        # audit #10: stop on CAPTCHA / challenge / rate-limit page.
+                        if await _challenge_detected(page):
+                            logger.error("LinkedIn CAPTCHA/challenge detected — backing off, ending scrape.")
+                            record_session_event(
+                                "linkedin", "EXPIRED",
+                                "CAPTCHA/challenge during scrape — run login_setup.py --platform linkedin and solve it.",
+                            )
+                            await context.close()
+                            return jobs
 
-                    for idx in range(count):
-                        card = cards.nth(idx)
-                        try:
-                            await card.scroll_into_view_if_needed()
+                        for _ in range(3):
+                            await page.mouse.wheel(0, 800)
                             await page.wait_for_timeout(random.randint(800, 1800))
 
-                            link = await card.locator("a").first.get_attribute("href") or ""
-                            if link.startswith("/"):
-                                link = "https://www.linkedin.com" + link
-                            fp = _fingerprint(link)
-                            if fp in seen_fingerprints:
+                        cards = page.locator(SEL["cards"])
+                        count = min(await cards.count(), settings.scrape_max_cards)
+                        logger.info("LinkedIn found %d cards (batch %s, page %d)", count, kw_batch, page_idx + 1)
+                        if count == 0:
+                            break  # no results here → no point paging further
+
+                        new_this_page = 0
+                        for idx in range(count):
+                            card = cards.nth(idx)
+                            try:
+                                await card.scroll_into_view_if_needed()
+                                await page.wait_for_timeout(random.randint(800, 1800))
+
+                                link = await card.locator("a").first.get_attribute("href") or ""
+                                if link.startswith("/"):
+                                    link = "https://www.linkedin.com" + link
+                                fp = _fingerprint(link)
+                                if fp in seen_fingerprints:
+                                    continue
+                                seen_fingerprints.add(fp)
+                                new_this_page += 1
+
+                                title = await _safe_text(card.locator(SEL["title"]))
+                                company = await _safe_text(card.locator(SEL["company"]))
+                                location = await _safe_text(card.locator(SEL["location"]))  # audit #7
+                                posted_time = await _extract_posted_time(card)
+
+                                # Click to load detail pane
+                                await card.click()
+                                await page.wait_for_timeout(random.randint(2500, 4500))
+
+                                is_easy_apply = await _detect_easy_apply(page)
+                                description = await _safe_text(page.locator(SEL["description"]))
+
+                                if title and company and link:
+                                    jobs.append(JobRecord(
+                                        self.source, title, company, description,
+                                        link, is_easy_apply, posted_time, location=location,
+                                    ))
+                                    logger.debug(
+                                        "LinkedIn job: %s @ %s | %s | EasyApply=%s | Posted=%s",
+                                        title, company, location, is_easy_apply, posted_time,
+                                    )
+                            except Exception as exc:
+                                logger.warning("LinkedIn card %d error: %s", idx, exc)
                                 continue
-                            seen_fingerprints.add(fp)
 
-                            title = await _safe_text(card.locator(
-                                ".base-search-card__title, h3, "
-                                ".artdeco-entity-lockup__title, .job-card-list__title"
-                            ))
-                            company = await _safe_text(card.locator(
-                                ".base-search-card__subtitle, h4, "
-                                ".artdeco-entity-lockup__subtitle, .job-card-container__company-name"
-                            ))
-                            posted_time = await _extract_posted_time(card)
+                        if new_this_page == 0:
+                            break  # entire page was duplicates → stop paging
+                    except Exception as exc:
+                        logger.error("LinkedIn batch %s page %d failed: %s", kw_batch, page_idx + 1, exc)
+                        break
 
-                            # Click to load detail pane
-                            await card.click()
-                            await page.wait_for_timeout(random.randint(2500, 4500))
-
-                            is_easy_apply = await _detect_easy_apply(page)
-                            description = await _safe_text(page.locator(
-                                ".description__text, .show-more-less-html__markup, "
-                                "#job-details, .jobs-description"
-                            ))
-
-                            if title and company and link:
-                                jobs.append(JobRecord(
-                                    self.source, title, company, description,
-                                    link, is_easy_apply, posted_time,
-                                ))
-                                logger.debug(
-                                    "LinkedIn job: %s @ %s | EasyApply=%s | Posted=%s",
-                                    title, company, is_easy_apply, posted_time,
-                                )
-                        except Exception as exc:
-                            logger.warning("LinkedIn card %d error: %s", idx, exc)
-                            continue
-                except Exception as exc:
-                    logger.error("LinkedIn batch %s failed: %s", kw_batch, exc)
-                    continue
+                    await page.wait_for_timeout(random.randint(3000, 7000))  # between pages
 
                 # Human-like pause between keyword searches
                 await page.wait_for_timeout(random.randint(5000, 12000))
@@ -149,12 +171,17 @@ def _fingerprint(link: str) -> str:
     return hashlib.md5(clean.encode()).hexdigest()
 
 
+async def _challenge_detected(page) -> bool:
+    """audit #10: detect a CAPTCHA / challenge / rate-limit interstitial."""
+    try:
+        body = await _safe_text(page.locator("body"))
+    except Exception:
+        body = ""
+    return looks_like_challenge(page.url, body)
+
+
 async def _detect_easy_apply(page) -> bool:
-    btn = page.locator(
-        ".jobs-apply-button--top-card button, "
-        ".jobs-unified-top-card__apply-button, "
-        ".job-view-layout .jobs-apply-button"
-    ).first
+    btn = page.locator(SEL["easy_apply_button"]).first
     if await btn.count() == 0:
         return False
     try:
@@ -165,10 +192,7 @@ async def _detect_easy_apply(page) -> bool:
 
 
 async def _extract_posted_time(card) -> str:
-    text = await _safe_text(card.locator(
-        "time, .job-search-card__listdate, "
-        ".tvm__text--low-emphasis, .job-card-container__listed-time"
-    ))
+    text = await _safe_text(card.locator(SEL["posted_time"]))
     if text:
         return text
     try:
@@ -195,6 +219,3 @@ def _build_keyword_batches(keywords: list[str], batch_size: int = 3) -> list[lis
     for i in range(0, len(clean), batch_size):
         out.append(clean[i:i + batch_size])
     return out or [["ITSM Manager"]]
-
-
-import re

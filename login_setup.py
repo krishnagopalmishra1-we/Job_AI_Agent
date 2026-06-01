@@ -1,33 +1,64 @@
+import argparse
 import asyncio
-from playwright.async_api import async_playwright
-from job_agent.config import settings
+import sys
 
-async def main():
+from playwright.async_api import async_playwright
+
+from job_agent.config import settings
+from job_agent.session_manager import prepare_platform_session
+
+LOGIN_URLS = {
+    "linkedin": "https://www.linkedin.com/login",
+    "naukri": "https://www.naukri.com/nlogin/login",
+}
+
+
+async def login_platform(platform: str) -> None:
+    """Open a visible browser on the platform's dedicated session profile so the
+    developer can log in once. Cookies persist in ./sessions/<platform>/."""
+    url = LOGIN_URLS[platform]
+    profile_dir = prepare_platform_session(platform)
+
     print("---------------------------------------------------------")
-    print("🤖 JOB AGENT LOGIN SETUP")
-    print("Opening a browser window for you...")
-    print("Please log in to LinkedIn AND Naukri.")
-    print("When you are done, close the browser window.")
+    print(f"🤖 JOB AGENT LOGIN SETUP — {platform.upper()}")
+    print(f"Opening a browser window for {platform}...")
+    print(f"Session profile: {profile_dir}")
+    print("Log in, then CLOSE the browser window when you're done.")
     print("---------------------------------------------------------")
-    
-    settings.playwright_profile_dir.mkdir(parents=True, exist_ok=True)
+
     async with async_playwright() as p:
         context = await p.chromium.launch_persistent_context(
-            user_data_dir=str(settings.playwright_profile_dir),
-            headless=False, # We explicitly want you to see this
+            user_data_dir=str(profile_dir),
+            headless=False,  # explicitly visible so the user can log in
         )
-        
         page = context.pages[0] if context.pages else await context.new_page()
-        await page.goto("https://www.linkedin.com/login")
-        
-        page2 = await context.new_page()
-        await page2.goto("https://www.naukri.com/nlogin/login")
-        
-        # Keep process alive until all pages are closed by the user
+        await page.goto(url)
+
+        # Keep process alive until the user closes the window.
         while context.pages:
             await asyncio.sleep(1)
-            
-    print("Session saved! You can now run the job agent normally.")
+
+    print(f"✅ {platform.capitalize()} session saved to {profile_dir}")
+
+
+async def main(platforms: list[str]) -> None:
+    for platform in platforms:
+        await login_platform(platform)
+    print("All requested sessions saved. You can now run the job agent normally.")
+
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+
+    parser = argparse.ArgumentParser(description="Set up persistent login sessions for the job agent.")
+    parser.add_argument(
+        "--platform",
+        choices=["linkedin", "naukri", "all"],
+        default="all",
+        help="Which platform session to refresh (default: all).",
+    )
+    args = parser.parse_args()
+
+    selected = ["linkedin", "naukri"] if args.platform == "all" else [args.platform]
+    asyncio.run(main(selected))

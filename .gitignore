@@ -10,7 +10,22 @@ venv/
 
 # Local runtime data
 job_agent.db
+job_agent.db-wal
+job_agent.db-shm
+*.db-wal
+*.db-shm
 playwright_profile/
+sessions/
+resumes/
+debug_screenshots/
+
+# Secrets (NEVER commit credentials/API keys)
+.env
+*.env
+job_agent/.env
+
+# Personal data — keep your real resume local; commit resume.txt.example instead
+resume.txt
 
 # IDE
 .vscode/

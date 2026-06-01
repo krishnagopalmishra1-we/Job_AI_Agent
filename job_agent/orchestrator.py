@@ -14,9 +14,11 @@ from .config import settings
 from .db import get_session, run_migrations
 from .decision import decide
 from .executor import ApplicationExecutor
-from .models import Application, Base, Job, LearningSignal
+from .learning import success_rate
+from .models import Application, Base, Job, JobStatus, LearningSignal, Outcome
+from .portals import is_external_portal
 from .processing import canonicalize_job_link, deduplicate_jobs
-from .resume_engine import ResumeEngine, ResumeModule
+from .resume_export import save_tailored_resume_files
 from .scrapers.linkedin import LinkedInScraper
 from .scrapers.naukri import NaukriScraper
 from .stealth import apply_stealth, random_user_agent, random_viewport
@@ -35,13 +37,16 @@ async def discover_jobs() -> int:
     run_migrations()  # adds any missing columns to existing DB
     ai_service = AIService()
 
-    resume_content = "Raw resume content not found."
+    resume_content = ""
     if settings.resume_path.exists():
-        resume_content = settings.resume_path.read_text(encoding="utf-8")
+        resume_content = settings.resume_path.read_text(encoding="utf-8").strip()
+    if not resume_content:
+        logger.warning(
+            "Resume file %s is empty/missing — tailored resumes will be limited.",
+            settings.resume_path,
+        )
 
-    resume_engine = ResumeEngine([ResumeModule("User Base Resume", resume_content)])
-
-    # Scrapers must run sequentially – they share the same Playwright profile dir
+    # Scrapers run sequentially; each uses its own per-platform session profile.
     logger.info("Discovery: scraping LinkedIn…")
     jobs = []
     try:
@@ -68,49 +73,99 @@ async def discover_jobs() -> int:
     if not unseen_jobs:
         return 0
 
+    # audit #3: feed prior positive outcomes into scoring so the loop actually
+    # influences future decisions (computed once per run).
+    learning_context = get_outcome_summary()
+    if learning_context:
+        logger.info("Scoring with learning context: %s", learning_context)
+
     # Concurrent AI scoring with a semaphore to avoid API rate-limit
     semaphore = asyncio.Semaphore(AI_CONCURRENCY)
 
     async def _score_and_process(job):
         async with semaphore:
             try:
-                scored = await ai_service.analyze_job(job, settings.profile_text, resume_content)
-                decision = decide(scored, settings.profile_text)
-                if decision.should_apply and not scored.tailored_resume:
-                    scored.tailored_resume = resume_engine.render_tailored_resume(scored)
-                logger.info(
-                    "Scored '%s' @ %s → %.0f%% match | apply=%s",
-                    scored.title, scored.company, scored.match_score, decision.should_apply,
+                scored = await ai_service.analyze_job(
+                    job, settings.profile_text, resume_content, learning_context=learning_context
                 )
-                return scored, decision
+                decision = decide(scored, settings.profile_text)
+                low_conf = False
+                # Bug 2: generate a COMPLETE tailored resume only for jobs we will
+                # pursue (auto-apply or manual handoff), via the dedicated engine.
+                if decision.should_apply and resume_content:
+                    scored.tailored_resume, low_conf = await ai_service.generate_tailored_resume(
+                        resume_content, job.description
+                    )
+                    if not scored.tailored_resume:
+                        # Never store an empty/skeleton resume — fall back to the
+                        # developer's full original content.
+                        scored.tailored_resume = resume_content
+                logger.info(
+                    "Scored '%s' @ %s → %.0f%% match | apply=%s | resume_words=%d",
+                    scored.title, scored.company, scored.match_score, decision.should_apply,
+                    len((scored.tailored_resume or "").split()),
+                )
+                return scored, decision, low_conf
             except Exception as exc:
                 logger.error("Scoring failed for '%s': %s", job.title, exc)
-                return None, None
+                return None, None, False
 
     results = await asyncio.gather(*(_score_and_process(j) for j in unseen_jobs))
 
     discovered = 0
     with get_session() as session:
-        for scored, decision in results:
+        for scored, decision, low_conf in results:
             if scored is None:
                 continue
+            should_apply = bool(decision.should_apply) if decision else False
+            link = canonicalize_job_link(scored.link)
+
+            # Bug 3: assign an explicit lifecycle status at insert time.
+            if not should_apply:
+                status = JobStatus.SKIPPED
+                application_url = ""
+            elif is_external_portal(link) or not scored.is_easy_apply:
+                # Offsite/company-portal application → human Manual Application Queue.
+                status = JobStatus.REQUIRES_MANUAL_APPLICATION
+                application_url = link
+            else:
+                status = JobStatus.APPROVED
+                application_url = ""
+
             db_job = Job(
                 source=scored.source,
                 title=scored.title,
                 company=scored.company,
+                location=getattr(scored, "location", "") or "",
                 description=scored.description,
-                link=canonicalize_job_link(scored.link),
+                link=link,
+                canonical_link=link,
                 requirements=scored.requirements,
                 match_score=scored.match_score,
                 rationale=scored.rationale,
-                is_relevant=decision.should_apply if decision else False,
+                is_relevant=should_apply,
                 tailored_resume=scored.tailored_resume,
                 recruiter_message=scored.recruiter_message,
                 is_easy_apply=scored.is_easy_apply,
                 posted_time=scored.posted_time,
                 approved_by_human=False,
+                status=status,
+                application_url=application_url,
             )
             session.add(db_job)
+
+            # Bug 2: persist the tailored resume to ./resumes and record its path.
+            if should_apply and scored.tailored_resume:
+                session.flush()  # assign db_job.id
+                paths = save_tailored_resume_files(
+                    db_job.id,
+                    scored.company,
+                    scored.tailored_resume,
+                    original_resume=resume_content,
+                    low_confidence=low_conf,
+                )
+                db_job.tailored_resume_path = paths.get("txt", "")
+
             discovered += 1
         session.commit()
 
@@ -143,16 +198,22 @@ async def execute_application(job_id: int, api_recruiter_message: str) -> dict:
         effective_message = getattr(job, 'recruiter_message', '').strip() or api_recruiter_message
         tailored_resume = getattr(job, 'tailored_resume', '') or ''
         job_link = job.link
+        platform = (job.source or "").strip().lower() or (
+            "naukri" if "naukri.com" in job_link.lower() else "linkedin"
+        )
+        prev_status = job.status
+        job.status = JobStatus.APPLYING  # Bug 3: reflect in-progress state
         logger.debug("Answer book has %d entries", len(answer_book))
 
     executor = ApplicationExecutor()
-    await executor.start()
+    await executor.start(platform)
     try:
         result = await executor.apply(
             job_link,
             effective_message,
             answer_book=answer_book,
             tailored_resume=tailored_resume,
+            job_id=job_id,
         )
         ok = bool(result.get("ok", False))
         status = result.get("status", "unknown")
@@ -160,16 +221,46 @@ async def execute_application(job_id: int, api_recruiter_message: str) -> dict:
 
         with get_session() as session:
             job = session.get(Job, job_id)
-            # Only record terminal outcomes; leave in inbox for needs_answers / portal_redirect
-            if status not in ("needs_answers", "portal_redirect"):
+
+            if status == "submitted" and ok:
+                # Bug 3: APPLIED only when the executor confirmed submission.
+                job.status = JobStatus.APPLIED
+                job.approved_by_human = True
                 session.add(Application(
                     job_id=job.id,
-                    status="submitted" if ok else "failed",
+                    status="submitted",
                     recruiter_message=effective_message,
                     tailored_resume=tailored_resume,
-                    outcome=status,
+                    outcome="submitted",
                 ))
-                job.approved_by_human = True
+            elif status == "requires_manual":
+                # Bug 3: external portal → human Manual Application Queue.
+                job.status = JobStatus.REQUIRES_MANUAL_APPLICATION
+                job.application_url = (
+                    result.get("application_url")
+                    or result.get("redirect_url")
+                    or job.application_url
+                    or job.link
+                )
+            elif status == "needs_answers":
+                # Stays in the inbox; user supplies answers and retries.
+                job.status = JobStatus.APPROVED
+            elif status == "session_expired":
+                # Bug 1: do not mark applied/failed; keep it actionable for retry
+                # after the developer refreshes the login. Alert already recorded.
+                job.status = prev_status if prev_status in JobStatus.INBOX else JobStatus.APPROVED
+            else:
+                # Bug 3: real automation failure — record error detail + screenshot.
+                job.status = JobStatus.FAILED
+                session.add(Application(
+                    job_id=job.id,
+                    status="failed",
+                    recruiter_message=effective_message,
+                    tailored_resume=tailored_resume,
+                    outcome=result.get("reason", "failed"),
+                    error_detail=result.get("error_detail") or result.get("message", ""),
+                    screenshot_path=result.get("screenshot_path", ""),
+                ))
 
             for question in result.get("unanswered_questions", []):
                 session.add(LearningSignal(
@@ -194,12 +285,16 @@ async def execute_application(job_id: int, api_recruiter_message: str) -> dict:
     except Exception as exc:
         logger.exception("execute_application raised for job %d: %s", job_id, exc)
         with get_session() as session:
+            job = session.get(Job, job_id)
+            if job:
+                job.status = JobStatus.FAILED
             session.add(Application(
                 job_id=job_id,
                 status="failed",
                 recruiter_message=f"Error: {exc}",
                 tailored_resume="",
                 outcome="exception",
+                error_detail=str(exc),
             ))
             session.commit()
         return {
@@ -211,13 +306,12 @@ async def execute_application(job_id: int, api_recruiter_message: str) -> dict:
 
 def get_pending_jobs() -> list[dict]:
     with get_session() as session:
-        # Keep failed attempts in inbox so user can retry after fixing inputs.
-        subq = select(Application.job_id).where(Application.status.in_(["submitted", "rejected"]))
+        # Inbox = APPROVED (queued) + FAILED (retryable). Manual-application and
+        # applied/skipped jobs are excluded (manual ones have their own queue).
         stmt = select(Job).where(
-            Job.is_relevant == True,
-            Job.id.not_in(subq)
+            Job.status.in_(JobStatus.INBOX)
         ).order_by(Job.created_at.desc())
-        
+
         jobs = session.scalars(stmt).all()
         jobs = sorted(
             jobs,
@@ -230,12 +324,16 @@ def get_pending_jobs() -> list[dict]:
                 "source": j.source,
                 "title": j.title,
                 "company": j.company,
+                "location": getattr(j, 'location', '') or '',
                 "description": j.description,
                 "requirements": j.requirements,
                 "rationale": j.rationale,
                 "match_score": j.match_score,
                 "link": j.link,
+                "status": getattr(j, 'status', JobStatus.APPROVED),
+                "application_url": getattr(j, 'application_url', ''),
                 "tailored_resume": getattr(j, 'tailored_resume', ''),
+                "tailored_resume_path": getattr(j, 'tailored_resume_path', ''),
                 "recruiter_message": getattr(j, 'recruiter_message', ''),
                 "is_easy_apply": getattr(j, 'is_easy_apply', False),
                 "posted_time": getattr(j, 'posted_time', 'Unknown'),
@@ -245,11 +343,50 @@ def get_pending_jobs() -> list[dict]:
             } for j in jobs
         ]
 
+
+def get_manual_application_queue() -> list[dict]:
+    """Jobs that require manual application via an external company portal (Bug 3)."""
+    with get_session() as session:
+        stmt = select(Job).where(
+            Job.status == JobStatus.REQUIRES_MANUAL_APPLICATION
+        ).order_by(Job.created_at.desc())
+        jobs = session.scalars(stmt).all()
+        return [
+            {
+                "id": j.id,
+                "source": j.source,
+                "title": j.title,
+                "company": j.company,
+                "location": getattr(j, 'location', '') or '',
+                "match_score": j.match_score,
+                "link": j.link,
+                "application_url": getattr(j, 'application_url', '') or j.link,
+                "tailored_resume": getattr(j, 'tailored_resume', ''),
+                "tailored_resume_path": getattr(j, 'tailored_resume_path', ''),
+                "posted_time": getattr(j, 'posted_time', 'Unknown'),
+            } for j in jobs
+        ]
+
+def reset_stale_applying() -> int:
+    """Recover jobs left in APPLYING by a crash/restart mid-application (Phase 2).
+
+    Without this, an interrupted apply would strand a job in APPLYING — invisible
+    in both the inbox and the manual queue. Reset them to APPROVED so they remain
+    actionable. Returns the number of jobs reset.
+    """
+    with get_session() as session:
+        stale = session.scalars(select(Job).where(Job.status == JobStatus.APPLYING)).all()
+        for job in stale:
+            job.status = JobStatus.APPROVED
+        return len(stale)
+
+
 def reject_job(job_id: int) -> bool:
     with get_session() as session:
         job = session.get(Job, job_id)
         if not job:
             return False
+        job.status = JobStatus.SKIPPED  # human chose to skip
         app = Application(
             job_id=job.id,
             status="rejected",
@@ -266,6 +403,8 @@ def mark_external_apply(job_id: int) -> bool:
         job = session.get(Job, job_id)
         if not job:
             return False
+        # Human confirmed they applied via the external portal.
+        job.status = JobStatus.APPLIED
         app = Application(
             job_id=job.id,
             status="submitted",
@@ -278,18 +417,123 @@ def mark_external_apply(job_id: int) -> bool:
         session.commit()
         return True
 
+def _local_day_bounds_utc() -> tuple[datetime, datetime]:
+    """Start/end of the current LOCAL day, expressed in UTC (audit #15).
+
+    applied_at is stored in UTC (datetime.utcnow). India has no DST, so a fixed
+    offset (default IST = +5:30) is correct and avoids a tzdata dependency.
+    """
+    offset = timedelta(minutes=settings.local_utc_offset_minutes)
+    now_local = datetime.utcnow() + offset
+    start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_local = start_local + timedelta(days=1)
+    return start_local - offset, end_local - offset
+
+
+def get_applied_jobs(limit: int = 100) -> list[dict]:
+    """Jobs that have been applied to, with their most recent recorded outcome (#3)."""
+    with get_session() as session:
+        stmt = select(Job).where(Job.status == JobStatus.APPLIED).order_by(Job.created_at.desc())
+        jobs = session.scalars(stmt).all()[:limit]
+        out: list[dict] = []
+        for j in jobs:
+            app = session.scalars(
+                select(Application)
+                .where(Application.job_id == j.id, Application.status == "submitted")
+                .order_by(Application.applied_at.desc())
+            ).first()
+            out.append({
+                "id": j.id,
+                "title": j.title,
+                "company": j.company,
+                "location": getattr(j, "location", "") or "",
+                "match_score": j.match_score,
+                "link": j.link,
+                "outcome": (app.outcome if app else Outcome.PENDING),
+                "applied_at": (app.applied_at.isoformat() if app and app.applied_at else None),
+            })
+        return out
+
+
+def record_outcome(job_id: int, outcome: str) -> bool:
+    """Record the post-application outcome (interview/offer/rejected/...) (#3).
+
+    Updates the most recent submitted Application for the job so success_rate and
+    the scoring learning-context reflect what actually happened.
+    """
+    outcome = (outcome or "").strip().lower()
+    if outcome not in Outcome.SELECTABLE:
+        return False
+    with get_session() as session:
+        app = session.scalars(
+            select(Application)
+            .where(Application.job_id == job_id, Application.status == "submitted")
+            .order_by(Application.applied_at.desc())
+        ).first()
+        if not app:
+            return False
+        app.outcome = outcome
+        session.commit()
+        return True
+
+
+def get_success_rate() -> float:
+    """Expose the (previously dead) learning.success_rate metric (#3)."""
+    with get_session() as session:
+        return success_rate(session)
+
+
+def get_outcome_summary(max_items: int = 8) -> str:
+    """Compact text summary of roles with positive outcomes, for scoring context (#3).
+
+    Returns '' when there is no positive history yet, so early runs are unaffected.
+    """
+    with get_session() as session:
+        positive = session.scalars(
+            select(Application)
+            .where(Application.outcome.in_(list(Outcome.POSITIVE)))
+            .order_by(Application.applied_at.desc())
+        ).all()
+        if not positive:
+            return ""
+        seen: list[str] = []
+        for app in positive:
+            job = session.get(Job, app.job_id)
+            if not job:
+                continue
+            tag = f"{job.title} @ {job.company} ({app.outcome})"
+            if tag not in seen:
+                seen.append(tag)
+            if len(seen) >= max_items:
+                break
+        if not seen:
+            return ""
+        return "Past roles where the candidate got positive responses: " + "; ".join(seen)
+
+
 def _applications_today(session) -> int:
-    start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-    end = start + timedelta(days=1)
-    stmt = select(Application).where(Application.applied_at >= start, Application.applied_at < end)
+    # audit #1: count only CONFIRMED submissions toward the daily cap — rejecting
+    # or failing on a job must NOT consume a slot.
+    start, end = _local_day_bounds_utc()
+    stmt = select(Application).where(
+        Application.applied_at >= start,
+        Application.applied_at < end,
+        Application.status == "submitted",
+    )
     return len(session.scalars(stmt).all())
 
 def _already_seen(session, link: str) -> bool:
+    # audit #16: indexed canonical-link lookup instead of scanning + re-canonicalizing
+    # every row in the table on each candidate.
     canonical = canonicalize_job_link(link)
-    for existing in session.scalars(select(Job.link)).all():
-        if canonicalize_job_link(existing) == canonical:
-            return True
-    return False
+    if not canonical:
+        return False
+    found = session.scalar(
+        select(Job.id).where(
+            (Job.canonical_link == canonical) | (Job.link == canonical) | (Job.link == link)
+        ).limit(1)
+    )
+    return found is not None
 
 
 def save_form_answers(answers: dict[str, str]) -> int:
@@ -490,8 +734,7 @@ def _parse_exact_date(text: str) -> datetime | None:
 
 async def refresh_pending_job_metadata(limit: int = 120) -> dict:
     with get_session() as session:
-        subq = select(Application.job_id).where(Application.status.in_(["submitted", "rejected"]))
-        stmt = select(Job).where(Job.is_relevant == True, Job.id.not_in(subq)).order_by(Job.created_at.desc())
+        stmt = select(Job).where(Job.status.in_(JobStatus.INBOX)).order_by(Job.created_at.desc())
         pending_jobs = session.scalars(stmt).all()
         target_ids = [
             j.id for j in pending_jobs

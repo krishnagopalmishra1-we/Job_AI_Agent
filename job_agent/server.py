@@ -16,26 +16,40 @@ from job_agent.log_config import configure_logging
 configure_logging()
 
 from job_agent.db import engine, get_session, run_migrations
-from job_agent.models import Application, Base, Job
+from job_agent.models import Application, Base, Job, JobStatus
 from job_agent.resume_export import build_upload_resume_files
+from job_agent.session_manager import get_latest_session_status
 
 from job_agent.orchestrator import (
     discover_jobs,
     execute_application,
     get_pending_jobs,
+    get_manual_application_queue,
+    get_applied_jobs,
+    record_outcome,
+    get_success_rate,
     reject_job,
     mark_external_apply,
     get_unanswered_form_questions,
     save_form_answers,
     refresh_pending_job_metadata,
+    reset_stale_applying,
 )
-from job_agent.config import settings, load_runtime_search_config
+from job_agent.config import settings, load_runtime_search_config, candidate_resume_basename
+
+import logging
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Job Agent API")
 
 # Ensure DB schema is up to date before serving any endpoints.
 Base.metadata.create_all(bind=engine)
 run_migrations()
+
+# Recover any jobs left stuck mid-apply by a previous crash/restart (Phase 2).
+_recovered = reset_stale_applying()
+if _recovered:
+    logger.warning("Reset %d job(s) stuck in APPLYING back to APPROVED on startup.", _recovered)
 
 import os
 static_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "static")
@@ -47,7 +61,12 @@ def serve_index():
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], # Since it's a local UI, allow all
+    # Local-only UI: restrict to localhost origins instead of "*". A wildcard with
+    # credentials is both invalid per the CORS spec and a security risk (Phase 2).
+    allow_origins=[
+        "http://127.0.0.1:8001", "http://localhost:8001",
+        "http://127.0.0.1:8000", "http://localhost:8000",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -81,11 +100,65 @@ def get_pending():
     jobs = get_pending_jobs()
     return {"status": "success", "data": jobs}
 
+
+@app.get("/api/manual_queue")
+def get_manual_queue():
+    """Jobs that require manual application via an external company portal (Bug 3)."""
+    jobs = get_manual_application_queue()
+    return {"status": "success", "data": jobs}
+
+
+@app.get("/api/session_status")
+def session_status():
+    """Per-platform login session health for the dashboard alert banner (Bug 1)."""
+    data = get_latest_session_status()
+    expired = [p for p, info in data.items() if info.get("status") == "EXPIRED"]
+    return {"status": "success", "data": data, "expired": expired}
+
+
+@app.get("/api/applied")
+def applied_jobs():
+    """Applied jobs + their recorded outcome, for the learning loop (audit #3)."""
+    return {"status": "success", "data": get_applied_jobs(), "success_rate": get_success_rate()}
+
+
+class OutcomeRequest(BaseModel):
+    outcome: str
+
+
+@app.post("/api/outcome/{job_id}")
+def set_outcome(job_id: int, req: OutcomeRequest):
+    """Record an applied job's outcome (interview/offer/rejected/...) (audit #3)."""
+    if record_outcome(job_id, req.outcome):
+        return {"status": "success", "message": "Outcome recorded"}
+    raise HTTPException(status_code=400, detail="Could not record outcome (no submitted application or invalid value).")
+
+async def _run_discovery_bg() -> None:
+    """Run discovery in-process and update agent status (audit #2)."""
+    _agent_status.update(phase="discovering", message="Scraping LinkedIn & Naukri…", current_job=None)
+    try:
+        count = await discover_jobs()
+        _agent_status.update(
+            phase="idle",
+            message=f"Discovery done. {count} new jobs added.",
+            last_discover_count=count,
+        )
+    except Exception as exc:
+        logger.exception("Background discovery failed: %s", exc)
+        _agent_status.update(phase="idle", message=f"Discovery error: {exc}")
+
+
 @app.post("/api/discover")
 async def trigger_discovery():
-    """Trigger the scraper and AI scoring engine to find new jobs."""
-    import subprocess
-    subprocess.Popen([sys.executable, "-m", "job_agent.cli_runner", "discover"])
+    """Start discovery as an in-process background task.
+
+    audit #2: previously spawned a SEPARATE process (subprocess) that wrote the
+    same SQLite file as the server, risking 'database is locked'. Now it runs in
+    this event loop, so there is a single writer.
+    """
+    if _agent_status.get("phase") == "discovering":
+        return {"status": "success", "message": "Discovery already running"}
+    asyncio.create_task(_run_discovery_bg())
     return {"status": "success", "message": "Discovery started in background"}
 
 
@@ -170,7 +243,7 @@ def download_tailored_resume(job_id: int, fmt: str, background_tasks: Background
     if not resume_text:
         raise HTTPException(status_code=404, detail="No resume text available for export.")
 
-    files = build_upload_resume_files("Krishna_Mishra_Resume", resume_text)
+    files = build_upload_resume_files(candidate_resume_basename(), resume_text)
     if not files:
         raise HTTPException(status_code=500, detail="Could not generate resume files.")
 
@@ -219,29 +292,36 @@ def get_stats():
     """Retrieve runtime job processing metrics for the dashboard."""
     with get_session() as session:
         start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-        
+
         scraped_stmt = select(Job).where(Job.created_at >= start)
         scraped_today = len(session.scalars(scraped_stmt).all())
-        
-        filtered_stmt = select(Job).where(Job.created_at >= start, Job.is_relevant == False)
+
+        filtered_stmt = select(Job).where(Job.created_at >= start, Job.status == JobStatus.SKIPPED)
         filtered_today = len(session.scalars(filtered_stmt).all())
-        
-        subq = select(Application.job_id).where(Application.status.in_(["submitted", "rejected"]))
-        inbox_stmt = select(Job).where(Job.is_relevant == True, Job.id.not_in(subq))
+
+        inbox_stmt = select(Job).where(Job.status.in_(JobStatus.INBOX))
         inbox_count = len(session.scalars(inbox_stmt).all())
-        
+
+        manual_stmt = select(Job).where(Job.status == JobStatus.REQUIRES_MANUAL_APPLICATION)
+        manual_count = len(session.scalars(manual_stmt).all())
+
         app_stmt = select(Application).where(Application.applied_at >= start, Application.status == 'submitted')
         applied_today = len(session.scalars(app_stmt).all())
-        
+
         return {
             "scraped_today": scraped_today,
             "filtered_today": filtered_today,
             "inbox_count": inbox_count,
-            "applied_today": applied_today
+            "manual_count": manual_count,
+            "applied_today": applied_today,
+            "success_rate": round(get_success_rate(), 1),  # audit #3
         }
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    # Bind to localhost only. This dashboard has NO authentication and can submit
+    # job applications, so it must never listen on 0.0.0.0 (Phase 2). For remote
+    # access use an SSH tunnel or put an authenticating reverse proxy in front.
+    uvicorn.run(app, host="127.0.0.1", port=8000)
 
 
 def _load_default_resume_text() -> str:
