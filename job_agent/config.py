@@ -51,11 +51,45 @@ class Settings:
     naukri_email: str = os.getenv("NAUKRI_EMAIL", "")
     naukri_password: str = os.getenv("NAUKRI_PASSWORD", "")
 
+    # Candidate display name used for uploaded/downloaded resume filenames
+    # (audit #12). Falls back to the resume's first non-comment line.
+    candidate_name: str = os.getenv("CANDIDATE_NAME", "")
+
+    # Scraper breadth/anti-detection knobs (audit #8, #10).
+    scrape_max_pages: int = int(os.getenv("SCRAPE_MAX_PAGES", "2"))
+    scrape_max_cards: int = int(os.getenv("SCRAPE_MAX_CARDS", "20"))
+
+    # Local day boundary for the daily-application limit (audit #15). India has
+    # no DST, so a fixed offset avoids a tzdata dependency on Windows. 330 = IST.
+    local_utc_offset_minutes: int = int(os.getenv("LOCAL_UTC_OFFSET_MINUTES", "330"))
+
 
 settings = Settings()
 
 
 SUPPORTED_PLATFORMS = ("linkedin", "naukri")
+
+
+def candidate_resume_basename() -> str:
+    """Filename stem for generated resume files (audit #12).
+
+    Order: CANDIDATE_NAME env → first non-comment line of resume.txt → generic.
+    """
+    name = (settings.candidate_name or "").strip()
+    if not name:
+        try:
+            if settings.resume_path.exists():
+                for line in settings.resume_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    s = line.strip()
+                    if s and not s.startswith("#"):
+                        name = s
+                        break
+        except Exception:
+            name = ""
+    name = name or "Candidate"
+    safe = "".join(ch if ch.isalnum() or ch in " ._-" else "" for ch in name).strip()
+    safe = "_".join(part for part in safe.split() if part)[:60]
+    return f"{safe or 'Candidate'}_Resume"
 
 
 def platform_profile_dir(platform: str) -> Path:

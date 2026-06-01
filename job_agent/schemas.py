@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 
@@ -13,6 +13,9 @@ class JobRecord:
     link: str
     is_easy_apply: bool
     posted_time: str
+    # audit #7. kw_only so the subclass ScoredJob's required fields still order
+    # correctly (a positional default can't precede non-default subclass fields).
+    location: str = field(default="", kw_only=True)
 
 
 @dataclass

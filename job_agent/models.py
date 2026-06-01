@@ -44,6 +44,23 @@ class SessionStatus:
     REAUTHENTICATED = "REAUTHENTICATED"
 
 
+class Outcome:
+    """Post-application outcomes for the learning loop (audit #3).
+
+    Stored on Application.outcome for submitted applications once the developer
+    records what happened. POSITIVE outcomes feed back into scoring context.
+    """
+
+    PENDING = "pending"        # applied, awaiting response
+    INTERVIEW = "interview"
+    OFFER = "offer"
+    REJECTED = "rejected"
+    NO_RESPONSE = "no_response"
+
+    SELECTABLE = (PENDING, INTERVIEW, OFFER, REJECTED, NO_RESPONSE)
+    POSITIVE = (INTERVIEW, OFFER)
+
+
 class Job(Base):
     __tablename__ = "jobs"
 
@@ -51,8 +68,11 @@ class Job(Base):
     source: Mapped[str] = mapped_column(String(50), nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     company: Mapped[str] = mapped_column(String(255), nullable=False)
+    location: Mapped[str] = mapped_column(String(255), default="")  # audit #7
     description: Mapped[str] = mapped_column(Text, nullable=False)
     link: Mapped[str] = mapped_column(String(1024), nullable=False, unique=True)
+    # Tracking-param-stripped link, indexed for O(1) duplicate lookups (audit #16).
+    canonical_link: Mapped[str] = mapped_column(String(1024), default="", index=True)
     requirements: Mapped[str] = mapped_column(Text, default="")
     match_score: Mapped[float] = mapped_column(Float, default=0)
     rationale: Mapped[str] = mapped_column(Text, default="")
