@@ -22,6 +22,12 @@ dependencies = [
 [project.scripts]
 job-agent = "job_agent.main:main"
 
+# Package only the job_agent package. Without this, setuptools flat-layout
+# auto-discovery fails once runtime dirs (sessions/, resumes/, static/, tests/)
+# exist: "Multiple top-level packages discovered". (audit follow-up to #20)
+[tool.setuptools.packages.find]
+include = ["job_agent*"]
+
 [build-system]
 requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
