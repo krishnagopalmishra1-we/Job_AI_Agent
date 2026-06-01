@@ -1,9 +1,0 @@
-# DUMP YOUR RAW RESUME TEXT BELOW THIS LINE.
-# You do not need to format it nicely. The AI will read it to generate applications.
-# ----------------------------------------------------
-Critical Incident Manager & ITSM Operations Lead | 12+ years IT/Telecom
-Expert: CIM, MIM, IM, PM, Change Management, Cross-functional Team Leadership, RCA, CSI, SLA Management
-ITIL V4 Specialist | ServiceNow, BMC Remedy, Jira Service Management
-Target Roles: Service Manager, Operational Manager, Service Delivery Manager (SDM), ITIL Process Manager, Service Management Lead, IT Infrastructure Manager, ITSM Governance Lead
-Preferred Locations: Delhi NCR, Noida, Gurgaon, Pune, Hyderabad, Bangalore
-Key Strengths: Process Governance, Team Mentoring, War-Room Leadership, Incident Playbooks, CSI Programs, SLA/KPI Reporting, Cross-Vendor Coordination

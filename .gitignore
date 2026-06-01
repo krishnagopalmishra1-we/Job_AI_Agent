@@ -20,5 +20,8 @@ debug_screenshots/
 *.env
 job_agent/.env
 
+# Personal data — keep your real resume local; commit resume.txt.example instead
+resume.txt
+
 # IDE
 .vscode/
