@@ -42,6 +42,16 @@ def _count_words(text: str) -> int:
     return len([w for w in re.split(r"\s+", (text or "").strip()) if w])
 
 
+def _safe_score(value) -> float:
+    """Parse the model's match_score defensively (audit #4): tolerate strings,
+    '85%', missing/garbage values, and clamp to 0-100."""
+    try:
+        num = float(re.sub(r"[^0-9.\-]", "", str(value)) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, min(100.0, num))
+
+
 class AIService:
     def __init__(self) -> None:
         if not settings.openai_api_key:
@@ -68,21 +78,38 @@ class AIService:
         )
         return response.choices[0].message.content or ""
 
-    async def analyze_job(self, job: JobRecord, profile_text: str, resume_text: str) -> ScoredJob:
+    async def analyze_job(
+        self, job: JobRecord, profile_text: str, resume_text: str, learning_context: str = ""
+    ) -> ScoredJob:
         """Score + summarise a job. The tailored resume is generated separately
-        (see generate_tailored_resume) so it never competes for tokens here."""
+        (see generate_tailored_resume) so it never competes for tokens here.
+
+        audit #4: the score is justified by an explicit matched/missing-skills
+        breakdown. audit #3: prior positive outcomes are passed as context so the
+        model can weight similar roles.
+        """
+        learning_block = (
+            f"\nCandidate's historical positive outcomes (weight similar roles higher):\n{learning_context}\n"
+            if learning_context else ""
+        )
         prompt = f"""
-You are a top-tier job application intelligence engine.
+You are a top-tier job application intelligence engine. Compare the candidate's
+ACTUAL experience to the job's requirements. Base match_score on how many
+must-have requirements the candidate genuinely meets — not on keyword overlap.
+
 Return ONLY strict JSON with keys:
-requirements (string), match_score (number 0-100), rationale (string),
-recruiter_message (string), is_relevant (boolean).
+requirements (string: the role's key requirements),
+matched_skills (array of strings the candidate genuinely has),
+missing_skills (array of strings the role wants but the candidate lacks),
+match_score (number 0-100), rationale (string), recruiter_message (string),
+is_relevant (boolean).
 
 Candidate Profile Highlights:
 {profile_text}
 
 Candidate Raw Resume:
 {resume_text}
-
+{learning_block}
 Job title: {job.title}
 Company: {job.company}
 Job description:
@@ -92,17 +119,25 @@ The recruiter_message must be a concise, professional outreach note (<= 1200 cha
 referencing the candidate's genuine, existing experience only. Do not fabricate.
         """
         result = await self._chat_json(prompt)
+        matched = result.get("matched_skills") or []
+        missing = result.get("missing_skills") or []
+        rationale = result.get("rationale", "")
+        if isinstance(matched, list) and matched:
+            rationale += "\n\nMatched: " + ", ".join(str(m) for m in matched[:15])
+        if isinstance(missing, list) and missing:
+            rationale += "\nMissing: " + ", ".join(str(m) for m in missing[:15])
         return ScoredJob(
             source=job.source,
             title=job.title,
             company=job.company,
+            location=getattr(job, 'location', '') or '',
             description=job.description,
             link=job.link,
             is_easy_apply=getattr(job, 'is_easy_apply', False),
             posted_time=getattr(job, 'posted_time', 'Unknown'),
             requirements=result.get("requirements", ""),
-            match_score=float(result.get("match_score", 0)),
-            rationale=result.get("rationale", ""),
+            match_score=_safe_score(result.get("match_score", 0)),
+            rationale=rationale,
             tailored_resume="",  # filled later by generate_tailored_resume
             recruiter_message=result.get("recruiter_message", ""),
             created_at=datetime.utcnow(),

@@ -14,7 +14,8 @@ from .config import settings
 from .db import get_session, run_migrations
 from .decision import decide
 from .executor import ApplicationExecutor
-from .models import Application, Base, Job, JobStatus, LearningSignal
+from .learning import success_rate
+from .models import Application, Base, Job, JobStatus, LearningSignal, Outcome
 from .portals import is_external_portal
 from .processing import canonicalize_job_link, deduplicate_jobs
 from .resume_export import save_tailored_resume_files
@@ -72,13 +73,21 @@ async def discover_jobs() -> int:
     if not unseen_jobs:
         return 0
 
+    # audit #3: feed prior positive outcomes into scoring so the loop actually
+    # influences future decisions (computed once per run).
+    learning_context = get_outcome_summary()
+    if learning_context:
+        logger.info("Scoring with learning context: %s", learning_context)
+
     # Concurrent AI scoring with a semaphore to avoid API rate-limit
     semaphore = asyncio.Semaphore(AI_CONCURRENCY)
 
     async def _score_and_process(job):
         async with semaphore:
             try:
-                scored = await ai_service.analyze_job(job, settings.profile_text, resume_content)
+                scored = await ai_service.analyze_job(
+                    job, settings.profile_text, resume_content, learning_context=learning_context
+                )
                 decision = decide(scored, settings.profile_text)
                 low_conf = False
                 # Bug 2: generate a COMPLETE tailored resume only for jobs we will
@@ -127,8 +136,10 @@ async def discover_jobs() -> int:
                 source=scored.source,
                 title=scored.title,
                 company=scored.company,
+                location=getattr(scored, "location", "") or "",
                 description=scored.description,
                 link=link,
+                canonical_link=link,
                 requirements=scored.requirements,
                 match_score=scored.match_score,
                 rationale=scored.rationale,
@@ -313,6 +324,7 @@ def get_pending_jobs() -> list[dict]:
                 "source": j.source,
                 "title": j.title,
                 "company": j.company,
+                "location": getattr(j, 'location', '') or '',
                 "description": j.description,
                 "requirements": j.requirements,
                 "rationale": j.rationale,
@@ -345,6 +357,7 @@ def get_manual_application_queue() -> list[dict]:
                 "source": j.source,
                 "title": j.title,
                 "company": j.company,
+                "location": getattr(j, 'location', '') or '',
                 "match_score": j.match_score,
                 "link": j.link,
                 "application_url": getattr(j, 'application_url', '') or j.link,
@@ -404,18 +417,123 @@ def mark_external_apply(job_id: int) -> bool:
         session.commit()
         return True
 
+def _local_day_bounds_utc() -> tuple[datetime, datetime]:
+    """Start/end of the current LOCAL day, expressed in UTC (audit #15).
+
+    applied_at is stored in UTC (datetime.utcnow). India has no DST, so a fixed
+    offset (default IST = +5:30) is correct and avoids a tzdata dependency.
+    """
+    offset = timedelta(minutes=settings.local_utc_offset_minutes)
+    now_local = datetime.utcnow() + offset
+    start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_local = start_local + timedelta(days=1)
+    return start_local - offset, end_local - offset
+
+
+def get_applied_jobs(limit: int = 100) -> list[dict]:
+    """Jobs that have been applied to, with their most recent recorded outcome (#3)."""
+    with get_session() as session:
+        stmt = select(Job).where(Job.status == JobStatus.APPLIED).order_by(Job.created_at.desc())
+        jobs = session.scalars(stmt).all()[:limit]
+        out: list[dict] = []
+        for j in jobs:
+            app = session.scalars(
+                select(Application)
+                .where(Application.job_id == j.id, Application.status == "submitted")
+                .order_by(Application.applied_at.desc())
+            ).first()
+            out.append({
+                "id": j.id,
+                "title": j.title,
+                "company": j.company,
+                "location": getattr(j, "location", "") or "",
+                "match_score": j.match_score,
+                "link": j.link,
+                "outcome": (app.outcome if app else Outcome.PENDING),
+                "applied_at": (app.applied_at.isoformat() if app and app.applied_at else None),
+            })
+        return out
+
+
+def record_outcome(job_id: int, outcome: str) -> bool:
+    """Record the post-application outcome (interview/offer/rejected/...) (#3).
+
+    Updates the most recent submitted Application for the job so success_rate and
+    the scoring learning-context reflect what actually happened.
+    """
+    outcome = (outcome or "").strip().lower()
+    if outcome not in Outcome.SELECTABLE:
+        return False
+    with get_session() as session:
+        app = session.scalars(
+            select(Application)
+            .where(Application.job_id == job_id, Application.status == "submitted")
+            .order_by(Application.applied_at.desc())
+        ).first()
+        if not app:
+            return False
+        app.outcome = outcome
+        session.commit()
+        return True
+
+
+def get_success_rate() -> float:
+    """Expose the (previously dead) learning.success_rate metric (#3)."""
+    with get_session() as session:
+        return success_rate(session)
+
+
+def get_outcome_summary(max_items: int = 8) -> str:
+    """Compact text summary of roles with positive outcomes, for scoring context (#3).
+
+    Returns '' when there is no positive history yet, so early runs are unaffected.
+    """
+    with get_session() as session:
+        positive = session.scalars(
+            select(Application)
+            .where(Application.outcome.in_(list(Outcome.POSITIVE)))
+            .order_by(Application.applied_at.desc())
+        ).all()
+        if not positive:
+            return ""
+        seen: list[str] = []
+        for app in positive:
+            job = session.get(Job, app.job_id)
+            if not job:
+                continue
+            tag = f"{job.title} @ {job.company} ({app.outcome})"
+            if tag not in seen:
+                seen.append(tag)
+            if len(seen) >= max_items:
+                break
+        if not seen:
+            return ""
+        return "Past roles where the candidate got positive responses: " + "; ".join(seen)
+
+
 def _applications_today(session) -> int:
-    start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-    end = start + timedelta(days=1)
-    stmt = select(Application).where(Application.applied_at >= start, Application.applied_at < end)
+    # audit #1: count only CONFIRMED submissions toward the daily cap — rejecting
+    # or failing on a job must NOT consume a slot.
+    start, end = _local_day_bounds_utc()
+    stmt = select(Application).where(
+        Application.applied_at >= start,
+        Application.applied_at < end,
+        Application.status == "submitted",
+    )
     return len(session.scalars(stmt).all())
 
 def _already_seen(session, link: str) -> bool:
+    # audit #16: indexed canonical-link lookup instead of scanning + re-canonicalizing
+    # every row in the table on each candidate.
     canonical = canonicalize_job_link(link)
-    for existing in session.scalars(select(Job.link)).all():
-        if canonicalize_job_link(existing) == canonical:
-            return True
-    return False
+    if not canonical:
+        return False
+    found = session.scalar(
+        select(Job.id).where(
+            (Job.canonical_link == canonical) | (Job.link == canonical) | (Job.link == link)
+        ).limit(1)
+    )
+    return found is not None
 
 
 def save_form_answers(answers: dict[str, str]) -> int:
