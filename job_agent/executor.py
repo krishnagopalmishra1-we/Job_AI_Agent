@@ -9,7 +9,7 @@ from typing import Any
 
 from playwright.async_api import BrowserContext, Page, async_playwright
 
-from .config import load_runtime_search_config, settings
+from .config import candidate_resume_basename, load_runtime_search_config, settings
 from .portals import is_external_portal, matched_portal
 from .resume_export import build_upload_resume_files
 from .session_manager import ensure_authenticated, prepare_platform_session
@@ -106,10 +106,10 @@ class ApplicationExecutor:
                 "External company career portal detected — manual application required.",
             )
 
-        # Generate recruiter-safe upload artifacts with fixed base name.
+        # Generate recruiter-safe upload artifacts (audit #12: name from config/resume).
         # Order is important: prefer PDF, fallback to DOCX.
         resume_files: list[Path] = build_upload_resume_files(
-            base_name="Krishna_Mishra_Resume",
+            base_name=candidate_resume_basename(),
             tailored_resume=tailored_resume,
         )
 
@@ -130,8 +130,13 @@ class ApplicationExecutor:
                 else:
                     result = await self._apply_linkedin(page, link, recruiter_message, answer_book, resume_files, job_id)
 
-                # requires_manual / needs_answers are terminal-for-this-run; do not retry.
-                if result["ok"] or result["status"] in ("requires_manual", "needs_answers"):
+                # Terminal-for-this-run; do not retry. audit #5: never retry after a
+                # Submit click that we couldn't confirm — retrying could double-submit.
+                if (
+                    result["ok"]
+                    or result["status"] in ("requires_manual", "needs_answers")
+                    or result.get("reason") == "no_confirmation"
+                ):
                     return result
 
                 logger.warning(
@@ -167,6 +172,13 @@ class ApplicationExecutor:
     ) -> dict[str, Any]:
         # Dismiss any modal/cookie banners first
         await self._dismiss_overlays(page)
+
+        # audit #5: never re-submit a job LinkedIn already shows as applied (e.g. a
+        # retry after an unconfirmed submit, or a job applied to earlier).
+        if await self._already_applied_linkedin(page):
+            await page.close()
+            logger.info("LinkedIn already shows this job as applied; not re-submitting: %s", link)
+            return _ok("Application already submitted (detected on the job page).", [], {})
 
         easy_apply_btn = page.locator(
             "button[aria-label*='Easy Apply'], "
@@ -819,6 +831,27 @@ class ApplicationExecutor:
             except Exception:
                 continue
         return learned
+
+    async def _already_applied_linkedin(self, page: Page) -> bool:
+        """audit #5: detect LinkedIn's 'already applied' state to avoid double-submit."""
+        try:
+            badge = page.locator(
+                ".jobs-s-apply--applied, .artdeco-inline-feedback--success, "
+                ".jobs-apply-button--applied"
+            ).first
+            if await badge.count() > 0 and await badge.is_visible():
+                return True
+        except Exception:
+            pass
+        try:
+            txt = page.locator(
+                r"text=/application submitted|you applied|applied \d+ (day|hour|week|month)s? ago/i"
+            ).first
+            if await txt.count() > 0 and await txt.is_visible():
+                return True
+        except Exception:
+            pass
+        return False
 
     async def _application_success_detected(self, page: Page) -> bool:
         try:
