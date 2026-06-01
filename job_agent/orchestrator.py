@@ -14,9 +14,10 @@ from .config import settings
 from .db import get_session, run_migrations
 from .decision import decide
 from .executor import ApplicationExecutor
-from .models import Application, Base, Job, LearningSignal
+from .models import Application, Base, Job, JobStatus, LearningSignal
+from .portals import is_external_portal
 from .processing import canonicalize_job_link, deduplicate_jobs
-from .resume_engine import ResumeEngine, ResumeModule
+from .resume_export import save_tailored_resume_files
 from .scrapers.linkedin import LinkedInScraper
 from .scrapers.naukri import NaukriScraper
 from .stealth import apply_stealth, random_user_agent, random_viewport
@@ -35,13 +36,16 @@ async def discover_jobs() -> int:
     run_migrations()  # adds any missing columns to existing DB
     ai_service = AIService()
 
-    resume_content = "Raw resume content not found."
+    resume_content = ""
     if settings.resume_path.exists():
-        resume_content = settings.resume_path.read_text(encoding="utf-8")
+        resume_content = settings.resume_path.read_text(encoding="utf-8").strip()
+    if not resume_content:
+        logger.warning(
+            "Resume file %s is empty/missing — tailored resumes will be limited.",
+            settings.resume_path,
+        )
 
-    resume_engine = ResumeEngine([ResumeModule("User Base Resume", resume_content)])
-
-    # Scrapers must run sequentially – they share the same Playwright profile dir
+    # Scrapers run sequentially; each uses its own per-platform session profile.
     logger.info("Discovery: scraping LinkedIn…")
     jobs = []
     try:
@@ -76,41 +80,81 @@ async def discover_jobs() -> int:
             try:
                 scored = await ai_service.analyze_job(job, settings.profile_text, resume_content)
                 decision = decide(scored, settings.profile_text)
-                if decision.should_apply and not scored.tailored_resume:
-                    scored.tailored_resume = resume_engine.render_tailored_resume(scored)
+                low_conf = False
+                # Bug 2: generate a COMPLETE tailored resume only for jobs we will
+                # pursue (auto-apply or manual handoff), via the dedicated engine.
+                if decision.should_apply and resume_content:
+                    scored.tailored_resume, low_conf = await ai_service.generate_tailored_resume(
+                        resume_content, job.description
+                    )
+                    if not scored.tailored_resume:
+                        # Never store an empty/skeleton resume — fall back to the
+                        # developer's full original content.
+                        scored.tailored_resume = resume_content
                 logger.info(
-                    "Scored '%s' @ %s → %.0f%% match | apply=%s",
+                    "Scored '%s' @ %s → %.0f%% match | apply=%s | resume_words=%d",
                     scored.title, scored.company, scored.match_score, decision.should_apply,
+                    len((scored.tailored_resume or "").split()),
                 )
-                return scored, decision
+                return scored, decision, low_conf
             except Exception as exc:
                 logger.error("Scoring failed for '%s': %s", job.title, exc)
-                return None, None
+                return None, None, False
 
     results = await asyncio.gather(*(_score_and_process(j) for j in unseen_jobs))
 
     discovered = 0
     with get_session() as session:
-        for scored, decision in results:
+        for scored, decision, low_conf in results:
             if scored is None:
                 continue
+            should_apply = bool(decision.should_apply) if decision else False
+            link = canonicalize_job_link(scored.link)
+
+            # Bug 3: assign an explicit lifecycle status at insert time.
+            if not should_apply:
+                status = JobStatus.SKIPPED
+                application_url = ""
+            elif is_external_portal(link) or not scored.is_easy_apply:
+                # Offsite/company-portal application → human Manual Application Queue.
+                status = JobStatus.REQUIRES_MANUAL_APPLICATION
+                application_url = link
+            else:
+                status = JobStatus.APPROVED
+                application_url = ""
+
             db_job = Job(
                 source=scored.source,
                 title=scored.title,
                 company=scored.company,
                 description=scored.description,
-                link=canonicalize_job_link(scored.link),
+                link=link,
                 requirements=scored.requirements,
                 match_score=scored.match_score,
                 rationale=scored.rationale,
-                is_relevant=decision.should_apply if decision else False,
+                is_relevant=should_apply,
                 tailored_resume=scored.tailored_resume,
                 recruiter_message=scored.recruiter_message,
                 is_easy_apply=scored.is_easy_apply,
                 posted_time=scored.posted_time,
                 approved_by_human=False,
+                status=status,
+                application_url=application_url,
             )
             session.add(db_job)
+
+            # Bug 2: persist the tailored resume to ./resumes and record its path.
+            if should_apply and scored.tailored_resume:
+                session.flush()  # assign db_job.id
+                paths = save_tailored_resume_files(
+                    db_job.id,
+                    scored.company,
+                    scored.tailored_resume,
+                    original_resume=resume_content,
+                    low_confidence=low_conf,
+                )
+                db_job.tailored_resume_path = paths.get("txt", "")
+
             discovered += 1
         session.commit()
 
@@ -143,16 +187,22 @@ async def execute_application(job_id: int, api_recruiter_message: str) -> dict:
         effective_message = getattr(job, 'recruiter_message', '').strip() or api_recruiter_message
         tailored_resume = getattr(job, 'tailored_resume', '') or ''
         job_link = job.link
+        platform = (job.source or "").strip().lower() or (
+            "naukri" if "naukri.com" in job_link.lower() else "linkedin"
+        )
+        prev_status = job.status
+        job.status = JobStatus.APPLYING  # Bug 3: reflect in-progress state
         logger.debug("Answer book has %d entries", len(answer_book))
 
     executor = ApplicationExecutor()
-    await executor.start()
+    await executor.start(platform)
     try:
         result = await executor.apply(
             job_link,
             effective_message,
             answer_book=answer_book,
             tailored_resume=tailored_resume,
+            job_id=job_id,
         )
         ok = bool(result.get("ok", False))
         status = result.get("status", "unknown")
@@ -160,16 +210,46 @@ async def execute_application(job_id: int, api_recruiter_message: str) -> dict:
 
         with get_session() as session:
             job = session.get(Job, job_id)
-            # Only record terminal outcomes; leave in inbox for needs_answers / portal_redirect
-            if status not in ("needs_answers", "portal_redirect"):
+
+            if status == "submitted" and ok:
+                # Bug 3: APPLIED only when the executor confirmed submission.
+                job.status = JobStatus.APPLIED
+                job.approved_by_human = True
                 session.add(Application(
                     job_id=job.id,
-                    status="submitted" if ok else "failed",
+                    status="submitted",
                     recruiter_message=effective_message,
                     tailored_resume=tailored_resume,
-                    outcome=status,
+                    outcome="submitted",
                 ))
-                job.approved_by_human = True
+            elif status == "requires_manual":
+                # Bug 3: external portal → human Manual Application Queue.
+                job.status = JobStatus.REQUIRES_MANUAL_APPLICATION
+                job.application_url = (
+                    result.get("application_url")
+                    or result.get("redirect_url")
+                    or job.application_url
+                    or job.link
+                )
+            elif status == "needs_answers":
+                # Stays in the inbox; user supplies answers and retries.
+                job.status = JobStatus.APPROVED
+            elif status == "session_expired":
+                # Bug 1: do not mark applied/failed; keep it actionable for retry
+                # after the developer refreshes the login. Alert already recorded.
+                job.status = prev_status if prev_status in JobStatus.INBOX else JobStatus.APPROVED
+            else:
+                # Bug 3: real automation failure — record error detail + screenshot.
+                job.status = JobStatus.FAILED
+                session.add(Application(
+                    job_id=job.id,
+                    status="failed",
+                    recruiter_message=effective_message,
+                    tailored_resume=tailored_resume,
+                    outcome=result.get("reason", "failed"),
+                    error_detail=result.get("error_detail") or result.get("message", ""),
+                    screenshot_path=result.get("screenshot_path", ""),
+                ))
 
             for question in result.get("unanswered_questions", []):
                 session.add(LearningSignal(
@@ -194,12 +274,16 @@ async def execute_application(job_id: int, api_recruiter_message: str) -> dict:
     except Exception as exc:
         logger.exception("execute_application raised for job %d: %s", job_id, exc)
         with get_session() as session:
+            job = session.get(Job, job_id)
+            if job:
+                job.status = JobStatus.FAILED
             session.add(Application(
                 job_id=job_id,
                 status="failed",
                 recruiter_message=f"Error: {exc}",
                 tailored_resume="",
                 outcome="exception",
+                error_detail=str(exc),
             ))
             session.commit()
         return {
@@ -211,13 +295,12 @@ async def execute_application(job_id: int, api_recruiter_message: str) -> dict:
 
 def get_pending_jobs() -> list[dict]:
     with get_session() as session:
-        # Keep failed attempts in inbox so user can retry after fixing inputs.
-        subq = select(Application.job_id).where(Application.status.in_(["submitted", "rejected"]))
+        # Inbox = APPROVED (queued) + FAILED (retryable). Manual-application and
+        # applied/skipped jobs are excluded (manual ones have their own queue).
         stmt = select(Job).where(
-            Job.is_relevant == True,
-            Job.id.not_in(subq)
+            Job.status.in_(JobStatus.INBOX)
         ).order_by(Job.created_at.desc())
-        
+
         jobs = session.scalars(stmt).all()
         jobs = sorted(
             jobs,
@@ -235,7 +318,10 @@ def get_pending_jobs() -> list[dict]:
                 "rationale": j.rationale,
                 "match_score": j.match_score,
                 "link": j.link,
+                "status": getattr(j, 'status', JobStatus.APPROVED),
+                "application_url": getattr(j, 'application_url', ''),
                 "tailored_resume": getattr(j, 'tailored_resume', ''),
+                "tailored_resume_path": getattr(j, 'tailored_resume_path', ''),
                 "recruiter_message": getattr(j, 'recruiter_message', ''),
                 "is_easy_apply": getattr(j, 'is_easy_apply', False),
                 "posted_time": getattr(j, 'posted_time', 'Unknown'),
@@ -245,11 +331,35 @@ def get_pending_jobs() -> list[dict]:
             } for j in jobs
         ]
 
+
+def get_manual_application_queue() -> list[dict]:
+    """Jobs that require manual application via an external company portal (Bug 3)."""
+    with get_session() as session:
+        stmt = select(Job).where(
+            Job.status == JobStatus.REQUIRES_MANUAL_APPLICATION
+        ).order_by(Job.created_at.desc())
+        jobs = session.scalars(stmt).all()
+        return [
+            {
+                "id": j.id,
+                "source": j.source,
+                "title": j.title,
+                "company": j.company,
+                "match_score": j.match_score,
+                "link": j.link,
+                "application_url": getattr(j, 'application_url', '') or j.link,
+                "tailored_resume": getattr(j, 'tailored_resume', ''),
+                "tailored_resume_path": getattr(j, 'tailored_resume_path', ''),
+                "posted_time": getattr(j, 'posted_time', 'Unknown'),
+            } for j in jobs
+        ]
+
 def reject_job(job_id: int) -> bool:
     with get_session() as session:
         job = session.get(Job, job_id)
         if not job:
             return False
+        job.status = JobStatus.SKIPPED  # human chose to skip
         app = Application(
             job_id=job.id,
             status="rejected",
@@ -266,6 +376,8 @@ def mark_external_apply(job_id: int) -> bool:
         job = session.get(Job, job_id)
         if not job:
             return False
+        # Human confirmed they applied via the external portal.
+        job.status = JobStatus.APPLIED
         app = Application(
             job_id=job.id,
             status="submitted",
@@ -490,8 +602,7 @@ def _parse_exact_date(text: str) -> datetime | None:
 
 async def refresh_pending_job_metadata(limit: int = 120) -> dict:
     with get_session() as session:
-        subq = select(Application.job_id).where(Application.status.in_(["submitted", "rejected"]))
-        stmt = select(Job).where(Job.is_relevant == True, Job.id.not_in(subq)).order_by(Job.created_at.desc())
+        stmt = select(Job).where(Job.status.in_(JobStatus.INBOX)).order_by(Job.created_at.desc())
         pending_jobs = session.scalars(stmt).all()
         target_ids = [
             j.id for j in pending_jobs

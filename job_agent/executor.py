@@ -3,16 +3,29 @@ from __future__ import annotations
 import logging
 import random
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from playwright.async_api import BrowserContext, Page, async_playwright
 
 from .config import load_runtime_search_config, settings
+from .portals import is_external_portal, matched_portal
 from .resume_export import build_upload_resume_files
+from .session_manager import ensure_authenticated, prepare_platform_session
 from .stealth import apply_stealth, random_user_agent, random_viewport
 
 logger = logging.getLogger(__name__)
+
+# Regex of platform confirmation phrases that prove an application was actually
+# submitted (Bug 3). Deliberately precise so a bare "apply" never matches.
+_SUCCESS_REGEX = (
+    r"application was sent|application sent|applied successfully|you applied|"
+    r"your application (?:was|has been) (?:sent|submitted|received)|"
+    r"application submitted|successfully (?:applied|submitted)|thank you for applying"
+)
+# How long to wait for a confirmation signal after clicking Submit.
+CONFIRMATION_TIMEOUT_MS = 15000
 
 # --------------------------------------------------------------------------- #
 # Max retries when an application step fails due to an overlay / transient err #
@@ -24,12 +37,16 @@ class ApplicationExecutor:
     def __init__(self) -> None:
         self._playwright = None
         self._context: BrowserContext | None = None
+        self._platform: str = "linkedin"
 
-    async def start(self) -> None:
+    async def start(self, platform: str = "linkedin") -> None:
+        # Bug 1: use the dedicated per-platform persistent profile so the login
+        # session survives between runs (migrating the legacy profile if needed).
+        self._platform = (platform or "linkedin").strip().lower()
+        profile_dir = prepare_platform_session(self._platform)
         self._playwright = await async_playwright().start()
-        settings.playwright_profile_dir.mkdir(parents=True, exist_ok=True)
         self._context = await self._playwright.chromium.launch_persistent_context(
-            user_data_dir=str(settings.playwright_profile_dir),
+            user_data_dir=str(profile_dir),
             headless=settings.run_headless,
             user_agent=random_user_agent(),
             viewport=random_viewport(),
@@ -41,7 +58,10 @@ class ApplicationExecutor:
             ],
         )
         await apply_stealth(self._context)
-        logger.info("Executor browser context started (headless=%s)", settings.run_headless)
+        logger.info(
+            "Executor browser context started for %s (headless=%s, profile=%s)",
+            self._platform, settings.run_headless, profile_dir,
+        )
 
     async def stop(self) -> None:
         if self._context:
@@ -59,6 +79,7 @@ class ApplicationExecutor:
         recruiter_message: str,
         answer_book: dict[str, str] | None = None,
         tailored_resume: str = "",
+        job_id: int = 0,
     ) -> dict[str, Any]:
         if not self._context:
             raise RuntimeError("Executor not started.")
@@ -66,6 +87,24 @@ class ApplicationExecutor:
 
         if link.startswith("/"):
             link = "https://www.linkedin.com" + link
+
+        platform = self._platform or ("naukri" if "naukri.com" in link.lower() else "linkedin")
+
+        # Bug 1: verify the platform session before doing anything. Do not crash,
+        # do not silently submit nothing — surface a clear, recoverable status.
+        healthy, detail = await ensure_authenticated(self._context, platform)
+        if not healthy:
+            return _expired(detail, link)
+
+        # Bug 3: if the apply URL is already a known external company portal,
+        # skip Playwright automation entirely and route to the manual queue.
+        if is_external_portal(link):
+            logger.info("Apply URL is an external portal (%s): %s", matched_portal(link), link)
+            return _requires_manual(
+                link,
+                "external_portal",
+                "External company career portal detected — manual application required.",
+            )
 
         # Generate recruiter-safe upload artifacts with fixed base name.
         # Order is important: prefer PDF, fallback to DOCX.
@@ -87,11 +126,12 @@ class ApplicationExecutor:
                 await page.wait_for_timeout(random.randint(2000, 4000))
 
                 if "naukri.com" in link.lower():
-                    result = await self._apply_naukri(page, link, answer_book, resume_files)
+                    result = await self._apply_naukri(page, link, answer_book, resume_files, job_id)
                 else:
-                    result = await self._apply_linkedin(page, link, recruiter_message, answer_book, resume_files)
+                    result = await self._apply_linkedin(page, link, recruiter_message, answer_book, resume_files, job_id)
 
-                if result["ok"] or result["status"] in ("portal_redirect", "needs_answers"):
+                # requires_manual / needs_answers are terminal-for-this-run; do not retry.
+                if result["ok"] or result["status"] in ("requires_manual", "needs_answers"):
                     return result
 
                 logger.warning(
@@ -123,6 +163,7 @@ class ApplicationExecutor:
     async def _apply_linkedin(
         self, page: Page, link: str, recruiter_message: str,
         answer_book: dict[str, str], resume_files: list[Path] | None = None,
+        job_id: int = 0,
     ) -> dict[str, Any]:
         # Dismiss any modal/cookie banners first
         await self._dismiss_overlays(page)
@@ -133,16 +174,17 @@ class ApplicationExecutor:
             "button.jobs-apply-button"
         )
         if await easy_apply_btn.count() == 0:
-            # Check if it's a plain "Apply" rather than Easy Apply
-            plain = page.locator("button:has-text('Apply')")
-            if await plain.count() == 0:
-                await page.close()
-                logger.warning("No Apply button found on LinkedIn page: %s", link)
-                return _fail("apply_button_missing", "Easy Apply button not found.", link)
-            await plain.first.click()
-            await page.wait_for_timeout(random.randint(2000, 3500))
+            # Bug 3: no Easy Apply → offsite/company-portal application. Route to
+            # the manual queue with the resolved external URL instead of falsely
+            # marking the job applied or failed.
+            external_url = await self._resolve_external_apply_url(page, link)
             await page.close()
-            return _fail("company_portal", "Redirected to company portal, not Easy Apply.", link)
+            logger.info("LinkedIn job has no Easy Apply; manual application at: %s", external_url)
+            return _requires_manual(
+                external_url,
+                "company_portal",
+                "LinkedIn job applies on an external company site — manual application required.",
+            )
 
         # Some LinkedIn pages render multiple apply buttons where the first is hidden.
         # Click the first visible candidate, then fallback to a JS click.
@@ -219,10 +261,24 @@ class ApplicationExecutor:
                 except Exception:
                     await self._dismiss_overlays(page)
                     await submit_btn.first.click(force=True)
-                await page.wait_for_timeout(random.randint(2000, 3500))
+
+                # Bug 3: only report APPLIED after a real confirmation signal.
+                if await self._wait_for_confirmation(page):
+                    await page.close()
+                    logger.info("LinkedIn Easy Apply confirmed submitted: %s", link)
+                    return _ok("Application submitted via LinkedIn Easy Apply.", unanswered, learned_answers)
+
+                shot = await self._screenshot(page, job_id, "linkedin_no_confirm")
                 await page.close()
-                logger.info("LinkedIn Easy Apply submitted: %s", link)
-                return _ok("Application submitted via LinkedIn Easy Apply.", unanswered, learned_answers)
+                logger.error("LinkedIn submit clicked but no confirmation detected within 15s: %s", link)
+                return _fail(
+                    "no_confirmation",
+                    "Clicked Submit but LinkedIn never showed an application-sent confirmation within 15s.",
+                    link,
+                    learned_answers,
+                    error_detail="Submit clicked; no confirmation selector matched before timeout.",
+                    screenshot_path=shot,
+                )
 
             # "Next" / "Review" button to advance step
             next_btn = page.locator(
@@ -283,8 +339,15 @@ class ApplicationExecutor:
                 "redirect_url": link,
             }
 
+        shot = await self._screenshot(page, job_id, "linkedin_no_submit")
         await page.close()
-        return _fail("submit_button_missing", "Could not locate Submit after walking all steps.", link, learned_answers)
+        return _fail(
+            "submit_button_missing",
+            "Could not locate Submit after walking all steps.",
+            link, learned_answers,
+            error_detail="Easy Apply dialog walked but no Submit button appeared.",
+            screenshot_path=shot,
+        )
 
     # ---------------------------------------------------------------------- #
     # Naukri Direct Apply                                                     #
@@ -292,22 +355,21 @@ class ApplicationExecutor:
     async def _apply_naukri(
         self, page: Page, link: str,
         answer_book: dict[str, str], resume_files: list[Path] | None = None,
+        job_id: int = 0,
     ) -> dict[str, Any]:
         # Dismiss chatbot / cookie overlays first
         await self._dismiss_overlays(page)
         await page.wait_for_timeout(random.randint(1000, 1800))
 
         if await self._is_company_portal_flow(page):
+            external_url = await self._resolve_external_apply_url(page, link)
             await page.close()
-            logger.info("Naukri job is a company-portal flow: %s", link)
-            return {
-                "ok": False,
-                "status": "portal_redirect",
-                "reason": "company_portal",
-                "message": "This role requires company portal application. Redirecting.",
-                "unanswered_questions": [],
-                "redirect_url": link,
-            }
+            logger.info("Naukri job is a company-portal flow; manual application at: %s", external_url)
+            return _requires_manual(
+                external_url,
+                "company_portal",
+                "Naukri job applies on an external company site — manual application required.",
+            )
 
         # Click any apply button on the page
         apply_btn = page.locator(
@@ -341,10 +403,24 @@ class ApplicationExecutor:
                 await submit_btn.first.scroll_into_view_if_needed()
                 await page.wait_for_timeout(random.randint(1200, 2000))
                 await submit_btn.first.click()
-                await page.wait_for_timeout(random.randint(1800, 2800))
+
+                # Bug 3: only report APPLIED after a real confirmation signal.
+                if await self._wait_for_confirmation(page):
+                    await page.close()
+                    logger.info("Naukri application confirmed submitted: %s", link)
+                    return _ok("Naukri application submitted.", unanswered, learned_answers)
+
+                shot = await self._screenshot(page, job_id, "naukri_no_confirm")
                 await page.close()
-                logger.info("Naukri application submitted: %s", link)
-                return _ok("Naukri application submitted.", unanswered, learned_answers)
+                logger.error("Naukri submit clicked but no confirmation detected within 15s: %s", link)
+                return _fail(
+                    "no_confirmation",
+                    "Clicked Submit but Naukri never showed a success confirmation within 15s.",
+                    link,
+                    learned_answers,
+                    error_detail="Submit clicked; no confirmation selector matched before timeout.",
+                    screenshot_path=shot,
+                )
 
             next_btn = page.locator(
                 "button:has-text('Continue'), "
@@ -398,8 +474,15 @@ class ApplicationExecutor:
                 "redirect_url": link,
             }
 
+        shot = await self._screenshot(page, job_id, "naukri_no_submit")
         await page.close()
-        return _fail("submit_button_missing", "Could not find Naukri submit button.", link, learned_answers)
+        return _fail(
+            "submit_button_missing",
+            "Could not find Naukri submit button.",
+            link, learned_answers,
+            error_detail="Naukri apply flow walked but no Submit button appeared.",
+            screenshot_path=shot,
+        )
 
     # ---------------------------------------------------------------------- #
     # Resume file upload                                                      #
@@ -738,13 +821,98 @@ class ApplicationExecutor:
         return learned
 
     async def _application_success_detected(self, page: Page) -> bool:
-        success_markers = page.locator(
-            "text=/application submitted|applied successfully|you applied|thank you for applying|your application has been submitted/i"
-        )
         try:
-            return await success_markers.count() > 0
+            markers = page.locator(f"text=/{_SUCCESS_REGEX}/i")
+            if await markers.count() > 0:
+                return True
         except Exception:
-            return False
+            pass
+        try:
+            url = (page.url or "").lower()
+            if "/applied/" in url or "post-apply" in url:
+                return True
+        except Exception:
+            pass
+        return False
+
+    async def _wait_for_confirmation(self, page: Page, timeout_ms: int = CONFIRMATION_TIMEOUT_MS) -> bool:
+        """
+        Bug 3: after clicking Submit, wait up to ``timeout_ms`` for a real
+        platform confirmation (success text or an /applied/ URL). Returns True
+        only when the submission is actually confirmed.
+        """
+        # Fast path: wait for a confirmation element to appear.
+        try:
+            await page.locator(f"text=/{_SUCCESS_REGEX}/i").first.wait_for(
+                state="visible", timeout=timeout_ms
+            )
+            return True
+        except Exception:
+            pass
+
+        # Fallback poll (also catches URL-based confirmations) up to the deadline.
+        waited = 0
+        step = 1000
+        while waited < timeout_ms:
+            if page.is_closed():
+                return False
+            try:
+                if await self._application_success_detected(page):
+                    return True
+            except Exception:
+                pass
+            await page.wait_for_timeout(step)
+            waited += step
+        return False
+
+    async def _resolve_external_apply_url(self, page: Page, link: str) -> str:
+        """
+        Best-effort resolution of the real external apply destination for a
+        company-portal job. Inspects apply anchors/buttons; falls back to the
+        current page URL, then the original link. Prefers a known portal domain.
+        """
+        candidates: list[str] = []
+        try:
+            anchors = page.locator(
+                "a:has-text('Apply'), a[aria-label*='Apply'], "
+                ".jobs-apply-button, a.apply-button, a[href*='apply']"
+            )
+            for i in range(min(await anchors.count(), 8)):
+                href = await anchors.nth(i).get_attribute("href")
+                if href:
+                    if href.startswith("/"):
+                        href = "https://www.linkedin.com" + href
+                    candidates.append(href)
+        except Exception:
+            pass
+
+        # Prefer a candidate that is a recognised external portal.
+        for href in candidates:
+            if is_external_portal(href):
+                return href
+
+        try:
+            current = page.url or ""
+        except Exception:
+            current = ""
+        if current and is_external_portal(current):
+            return current
+        if candidates:
+            return candidates[0]
+        return current or link
+
+    async def _screenshot(self, page: Page, job_id: int, tag: str) -> str:
+        """Save a debug screenshot to ./debug_screenshots/{job_id}_{timestamp}.png."""
+        try:
+            settings.debug_screenshots_dir.mkdir(parents=True, exist_ok=True)
+            ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+            path = settings.debug_screenshots_dir / f"{job_id}_{ts}_{tag}.png"
+            await page.screenshot(path=str(path), full_page=True)
+            logger.info("Saved failure screenshot: %s", path)
+            return str(path)
+        except Exception as exc:
+            logger.warning("Could not save screenshot for job %s: %s", job_id, exc)
+            return ""
 
     async def _find_missing_required_fields(self, page: Page) -> list[str]:
         missing: list[str] = []
@@ -873,10 +1041,20 @@ def _ok(message: str, unanswered: list[str], learned_answers: dict[str, str] | N
         "unanswered_questions": unanswered,
         "learned_answers": learned_answers or {},
         "redirect_url": None,
+        "application_url": "",
+        "error_detail": "",
+        "screenshot_path": "",
     }
 
 
-def _fail(reason: str, message: str, redirect_url: str, learned_answers: dict[str, str] | None = None) -> dict[str, Any]:
+def _fail(
+    reason: str,
+    message: str,
+    redirect_url: str,
+    learned_answers: dict[str, str] | None = None,
+    error_detail: str = "",
+    screenshot_path: str = "",
+) -> dict[str, Any]:
     return {
         "ok": False,
         "status": "failed",
@@ -885,6 +1063,41 @@ def _fail(reason: str, message: str, redirect_url: str, learned_answers: dict[st
         "unanswered_questions": [],
         "learned_answers": learned_answers or {},
         "redirect_url": redirect_url,
+        "application_url": "",
+        "error_detail": error_detail,
+        "screenshot_path": screenshot_path,
+    }
+
+
+def _requires_manual(application_url: str, reason: str, message: str) -> dict[str, Any]:
+    """Bug 3: external portal handoff to the human Manual Application Queue."""
+    return {
+        "ok": False,
+        "status": "requires_manual",
+        "reason": reason,
+        "message": message,
+        "unanswered_questions": [],
+        "learned_answers": {},
+        "redirect_url": application_url,
+        "application_url": application_url,
+        "error_detail": "",
+        "screenshot_path": "",
+    }
+
+
+def _expired(detail: str, link: str) -> dict[str, Any]:
+    """Bug 1: platform session expired and could not be auto-recovered."""
+    return {
+        "ok": False,
+        "status": "session_expired",
+        "reason": "session_expired",
+        "message": detail,
+        "unanswered_questions": [],
+        "learned_answers": {},
+        "redirect_url": link,
+        "application_url": "",
+        "error_detail": detail,
+        "screenshot_path": "",
     }
 
 

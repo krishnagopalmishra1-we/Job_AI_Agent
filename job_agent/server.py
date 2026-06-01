@@ -16,13 +16,15 @@ from job_agent.log_config import configure_logging
 configure_logging()
 
 from job_agent.db import engine, get_session, run_migrations
-from job_agent.models import Application, Base, Job
+from job_agent.models import Application, Base, Job, JobStatus
 from job_agent.resume_export import build_upload_resume_files
+from job_agent.session_manager import get_latest_session_status
 
 from job_agent.orchestrator import (
     discover_jobs,
     execute_application,
     get_pending_jobs,
+    get_manual_application_queue,
     reject_job,
     mark_external_apply,
     get_unanswered_form_questions,
@@ -80,6 +82,21 @@ def get_pending():
     """Retrieve all jobs waiting for human approval."""
     jobs = get_pending_jobs()
     return {"status": "success", "data": jobs}
+
+
+@app.get("/api/manual_queue")
+def get_manual_queue():
+    """Jobs that require manual application via an external company portal (Bug 3)."""
+    jobs = get_manual_application_queue()
+    return {"status": "success", "data": jobs}
+
+
+@app.get("/api/session_status")
+def session_status():
+    """Per-platform login session health for the dashboard alert banner (Bug 1)."""
+    data = get_latest_session_status()
+    expired = [p for p, info in data.items() if info.get("status") == "EXPIRED"]
+    return {"status": "success", "data": data, "expired": expired}
 
 @app.post("/api/discover")
 async def trigger_discovery():
@@ -219,24 +236,27 @@ def get_stats():
     """Retrieve runtime job processing metrics for the dashboard."""
     with get_session() as session:
         start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-        
+
         scraped_stmt = select(Job).where(Job.created_at >= start)
         scraped_today = len(session.scalars(scraped_stmt).all())
-        
-        filtered_stmt = select(Job).where(Job.created_at >= start, Job.is_relevant == False)
+
+        filtered_stmt = select(Job).where(Job.created_at >= start, Job.status == JobStatus.SKIPPED)
         filtered_today = len(session.scalars(filtered_stmt).all())
-        
-        subq = select(Application.job_id).where(Application.status.in_(["submitted", "rejected"]))
-        inbox_stmt = select(Job).where(Job.is_relevant == True, Job.id.not_in(subq))
+
+        inbox_stmt = select(Job).where(Job.status.in_(JobStatus.INBOX))
         inbox_count = len(session.scalars(inbox_stmt).all())
-        
+
+        manual_stmt = select(Job).where(Job.status == JobStatus.REQUIRES_MANUAL_APPLICATION)
+        manual_count = len(session.scalars(manual_stmt).all())
+
         app_stmt = select(Application).where(Application.applied_at >= start, Application.status == 'submitted')
         applied_today = len(session.scalars(app_stmt).all())
-        
+
         return {
             "scraped_today": scraped_today,
             "filtered_today": filtered_today,
             "inbox_count": inbox_count,
+            "manual_count": manual_count,
             "applied_today": applied_today
         }
 

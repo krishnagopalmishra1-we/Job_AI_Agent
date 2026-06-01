@@ -1,13 +1,18 @@
 // Navigation Logic
 document.querySelectorAll('.nav-btn').forEach(btn => {
     btn.addEventListener('click', (e) => {
-        if (['discoverBtn', 'discoverNowBtn', 'refreshMetaBtn'].includes(e.target.id)) return;
+        const el = e.currentTarget;  // robust even when an inner <span> is clicked
+        if (['discoverBtn', 'discoverNowBtn', 'refreshMetaBtn'].includes(el.id)) return;
+        if (!el.dataset.target) return;
 
         document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
         document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
 
-        e.target.classList.add('active');
-        document.getElementById(e.target.dataset.target).classList.add('active');
+        el.classList.add('active');
+        document.getElementById(el.dataset.target).classList.add('active');
+
+        if (el.dataset.target === 'manual') loadManualQueue();
+        if (el.dataset.target === 'dashboard') { loadConfig(); loadStats(); }
     });
 });
 
@@ -45,8 +50,99 @@ async function loadStats() {
         document.getElementById('stat-filtered').innerText = data.filtered_today;
         document.getElementById('stat-inbox').innerText = data.inbox_count;
         document.getElementById('stat-applied').innerText = data.applied_today;
+        const manualEl = document.getElementById('stat-manual');
+        if (manualEl) manualEl.innerText = data.manual_count || 0;
+        updateManualBadge(data.manual_count || 0);
     } catch (err) {
         console.error('Stats Error:', err);
+    }
+}
+
+function updateManualBadge(n) {
+    const badge = document.getElementById('manual-badge');
+    if (!badge) return;
+    badge.innerText = n;
+    badge.style.display = n ? 'inline-block' : 'none';
+}
+
+// Manual Application Queue (Bug 3) ───────────────────────────────────────────
+async function loadManualQueue() {
+    try {
+        const res = await fetch('/api/manual_queue');
+        const data = await res.json();
+        renderManualQueue(data.data || []);
+    } catch (err) {
+        console.error(err);
+        document.getElementById('manual-list').innerHTML =
+            `<div class="loading">Failed to load manual queue</div>`;
+    }
+}
+
+function renderManualQueue(jobs) {
+    const container = document.getElementById('manual-list');
+    updateManualBadge(jobs.length);
+    if (!jobs.length) {
+        container.innerHTML = `<div class="loading">No jobs require manual application right now.</div>`;
+        return;
+    }
+    container.innerHTML = '';
+    jobs.forEach(job => {
+        const card = document.createElement('div');
+        card.className = 'job-card manual-card';
+        const applyUrl = job.application_url || job.link;
+        const savedPath = job.tailored_resume_path
+            ? `<div class="manual-path" title="${job.tailored_resume_path}">Tailored resume: ${job.tailored_resume_path}</div>`
+            : '';
+        card.innerHTML = `
+            <h3>${job.title}</h3>
+            <div class="company">${job.company}</div>
+            <div class="score">${(job.match_score || 0).toFixed(1)}% Match</div>
+            <div class="manual-actions">
+                <a class="btn primary" href="${applyUrl}" target="_blank" rel="noopener">Open Company Portal ↗</a>
+                <a class="btn neutral" href="/api/jobs/${job.id}/resume/pdf" target="_blank">Resume PDF</a>
+                <a class="btn neutral" href="/api/jobs/${job.id}/resume/docx" target="_blank">Resume DOCX</a>
+                <button class="btn cancel mark-applied" data-id="${job.id}">Mark Applied</button>
+            </div>
+            ${savedPath}
+        `;
+        container.appendChild(card);
+    });
+    container.querySelectorAll('.mark-applied').forEach(b => {
+        b.addEventListener('click', async (e) => {
+            const id = e.currentTarget.dataset.id;
+            e.currentTarget.innerText = 'Saving...';
+            try {
+                await fetch(`/api/external_apply/${id}`, { method: 'POST' });
+                loadManualQueue();
+                loadStats();
+            } catch (err) {
+                console.error(err);
+                e.currentTarget.innerText = 'Mark Applied';
+            }
+        });
+    });
+}
+
+// Session expiry alert banner (Bug 1) ────────────────────────────────────────
+async function pollSessionStatus() {
+    const banner = document.getElementById('session-alert');
+    if (!banner) return;
+    try {
+        const res = await fetch('/api/session_status');
+        const data = await res.json();
+        const expired = data.expired || [];
+        if (expired.length) {
+            const msgs = expired.map(p => {
+                const info = (data.data && data.data[p]) || {};
+                return info.detail || `${p} session expired — run python login_setup.py --platform ${p} to refresh`;
+            });
+            banner.innerHTML = msgs.map(m => `⚠️ ${m}`).join('<br>');
+            banner.style.display = 'block';
+        } else {
+            banner.style.display = 'none';
+        }
+    } catch (_) {
+        // leave banner as-is on transient errors
     }
 }
 
@@ -251,19 +347,37 @@ document.getElementById('approveBtn').addEventListener('click', async (e) => {
     try {
         const data = await executeCurrentJob();
         const details = data.details || {};
+        const dStatus = details.status;
+
+        // External company portal → Manual Queue. Do NOT mark applied here; the
+        // user applies on the portal then clicks "Mark Applied" in that queue.
+        if (dStatus === 'requires_manual' || dStatus === 'portal_redirect') {
+            const url = details.application_url || details.redirect_url;
+            if (url) window.open(url, '_blank');
+            alert('This role applies on an external company portal. It has been moved to your Manual Queue with the tailored resume attached.');
+            closeModal();
+            loadJobs(); loadManualQueue(); loadStats();
+            return;
+        }
+
+        // Additional questions block submission → capture answers and retry.
+        if (dStatus === 'needs_answers' && Array.isArray(details.unanswered_questions) && details.unanswered_questions.length > 0) {
+            alert('Agent Notice: ' + data.message);
+            showAnswerFormPanel(details.unanswered_questions);
+            return;
+        }
+
+        // Login session expired → surface the actionable alert; job stays in inbox.
+        if (dStatus === 'session_expired') {
+            alert('Login session expired: ' + (details.message || data.message));
+            pollSessionStatus();
+            closeModal();
+            loadJobs(); loadStats();
+            return;
+        }
 
         if (data.status !== 'success') {
-            alert('Agent Notice: ' + data.message);
-
-            if (details.status === 'portal_redirect' && details.redirect_url) {
-                window.open(details.redirect_url, '_blank');
-                await fetch(`/api/external_apply/${currentJobId}`, { method: 'POST' });
-            }
-
-            if (details.status === 'needs_answers' && Array.isArray(details.unanswered_questions) && details.unanswered_questions.length > 0) {
-                showAnswerFormPanel(details.unanswered_questions);
-                return;
-            }
+            alert('Application not completed: ' + (data.message || 'failed'));
             closeModal();
         } else {
             alert(data.message || 'Application submitted.');
@@ -352,6 +466,8 @@ document.getElementById('rejectBtn').addEventListener('click', async (e) => {
 loadJobs();
 loadConfig();
 loadStats();
+pollSessionStatus();
+setInterval(pollSessionStatus, 12000);
 
 // ── Real-time agent status polling ──────────────────────────────────────────
 const _statusDot  = document.getElementById('agent-status-dot');

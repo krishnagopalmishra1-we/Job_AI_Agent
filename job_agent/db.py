@@ -15,6 +15,13 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, futu
 def run_migrations() -> None:
     """Safely add any missing columns to existing tables (SQLite-safe)."""
     _safe_add_column("jobs", "recruiter_message", "TEXT DEFAULT ''")
+    # Bug 3: explicit lifecycle status + manual-application handoff fields.
+    _safe_add_column("jobs", "status", "VARCHAR(40) DEFAULT 'DISCOVERED'")
+    _safe_add_column("jobs", "application_url", "VARCHAR(1024) DEFAULT ''")
+    _safe_add_column("jobs", "tailored_resume_path", "VARCHAR(1024) DEFAULT ''")
+    # Bug 3: persisted application failure context.
+    _safe_add_column("applications", "error_detail", "TEXT DEFAULT ''")
+    _safe_add_column("applications", "screenshot_path", "VARCHAR(1024) DEFAULT ''")
 
 
 def _safe_add_column(table: str, column: str, col_def: str) -> None:

@@ -11,6 +11,14 @@ venv/
 # Local runtime data
 job_agent.db
 playwright_profile/
+sessions/
+resumes/
+debug_screenshots/
+
+# Secrets (NEVER commit credentials/API keys)
+.env
+*.env
+job_agent/.env
 
 # IDE
 .vscode/

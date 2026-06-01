@@ -1,10 +1,46 @@
 from __future__ import annotations
 import json
+import logging
+import re
 from datetime import datetime
 from openai import AsyncOpenAI
 from tenacity import retry, stop_after_attempt, wait_exponential
 from .config import settings
 from .schemas import JobRecord, ScoredJob
+
+logger = logging.getLogger(__name__)
+
+# Bug 2: a complete 2-page resume is ~900-1200 words (~1200-1600 tokens); 4000
+# gives the model room to emit the full document without being truncated.
+RESUME_MAX_TOKENS = 4000
+
+# Minimum acceptable output length relative to the original resume before we
+# treat the generation as truncated/incomplete and retry.
+RESUME_MIN_RATIO = 0.60
+
+RESUME_SYSTEM_PROMPT = """You are a professional resume writer specializing in ATS optimization.
+You will receive a complete resume and a job description.
+Your task is to produce a COMPLETE tailored resume by rewriting only the bullet points under each work experience entry to emphasize responsibilities and achievements directly relevant to the job description. Naturally incorporate keywords from the job description.
+
+STRICT PRESERVATION RULES - do not change any of these under any circumstances:
+- Candidate full name
+- All contact information (email, phone, LinkedIn URL, location)
+- All company names
+- All job titles
+- All employment start and end dates
+- All education institution names, degrees, and years
+- All certification names, issuing bodies, and years
+- The overall structure, section order, and approximate length of the resume
+
+STRICT CONTENT RULES:
+- Do not add any skill, tool, technology, responsibility, or achievement that does not appear in the original resume. Do not fabricate. Rewrite what exists; do not invent.
+- Do not remove sections. Do not collapse multiple roles into one.
+- Your output must be the COMPLETE tailored resume - not a summary, not a list of suggested changes, not notes. The full resume, every section, ready to use."""
+
+
+def _count_words(text: str) -> int:
+    return len([w for w in re.split(r"\s+", (text or "").strip()) if w])
+
 
 class AIService:
     def __init__(self) -> None:
@@ -15,33 +51,45 @@ class AIService:
     @retry(wait=wait_exponential(multiplier=1, min=1, max=20), stop=stop_after_attempt(3))
     async def _chat_json(self, prompt: str) -> dict:
         response = await self.client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=settings.openai_model,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=2500,
-            response_format={ "type": "json_object" }
+            max_tokens=2000,
+            response_format={"type": "json_object"},
         )
         text = response.choices[0].message.content
         return json.loads(text)
 
+    @retry(wait=wait_exponential(multiplier=1, min=1, max=20), stop=stop_after_attempt(3))
+    async def _chat_text(self, messages: list[dict], max_tokens: int) -> str:
+        response = await self.client.chat.completions.create(
+            model=settings.openai_model,
+            messages=messages,
+            max_tokens=max_tokens,
+        )
+        return response.choices[0].message.content or ""
+
     async def analyze_job(self, job: JobRecord, profile_text: str, resume_text: str) -> ScoredJob:
+        """Score + summarise a job. The tailored resume is generated separately
+        (see generate_tailored_resume) so it never competes for tokens here."""
         prompt = f"""
 You are a top-tier job application intelligence engine.
 Return ONLY strict JSON with keys:
 requirements (string), match_score (number 0-100), rationale (string),
-tailored_resume (string), recruiter_message (string), is_relevant (boolean).
+recruiter_message (string), is_relevant (boolean).
 
 Candidate Profile Highlights:
 {profile_text}
 
 Candidate Raw Resume:
-{resume_text[:4000]}
+{resume_text}
 
 Job title: {job.title}
 Company: {job.company}
 Job description:
-{job.description[:4000]}
+{job.description[:6000]}
 
-Instruction: Powerfully and dynamically rewrite the Candidate Raw Resume into the tailored_resume (string) property. You must explicitly reshape bullet points, highlight relevant incident management frameworks, and weave in exact keywords from the Job Description into their historical impacts so they pass ATS screening flawlessly.
+The recruiter_message must be a concise, professional outreach note (<= 1200 chars)
+referencing the candidate's genuine, existing experience only. Do not fabricate.
         """
         result = await self._chat_json(prompt)
         return ScoredJob(
@@ -55,7 +103,80 @@ Instruction: Powerfully and dynamically rewrite the Candidate Raw Resume into th
             requirements=result.get("requirements", ""),
             match_score=float(result.get("match_score", 0)),
             rationale=result.get("rationale", ""),
-            tailored_resume=result.get("tailored_resume", ""),
+            tailored_resume="",  # filled later by generate_tailored_resume
             recruiter_message=result.get("recruiter_message", ""),
             created_at=datetime.utcnow(),
         )
+
+    async def generate_tailored_resume(
+        self, resume_text: str, job_description: str
+    ) -> tuple[str, bool]:
+        """
+        Produce a COMPLETE tailored resume (Bug 2).
+
+        Loads the full original resume (no truncation), uses a high token ceiling,
+        and validates the output length. If the model cut itself short (< 60% of
+        the original word count) it retries once asking it to continue. Returns
+        (tailored_resume_text, low_confidence) where low_confidence is True when
+        the output is still suspiciously short after the retry.
+        """
+        original = (resume_text or "").strip()
+        if not original:
+            logger.warning("generate_tailored_resume called with empty resume text.")
+            return "", True
+
+        user_prompt = (
+            "ORIGINAL RESUME:\n"
+            f"{original}\n\n"
+            "JOB DESCRIPTION:\n"
+            f"{(job_description or '').strip()}\n\n"
+            "Produce the complete tailored resume now."
+        )
+        messages = [
+            {"role": "system", "content": RESUME_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        try:
+            output = (await self._chat_text(messages, RESUME_MAX_TOKENS)).strip()
+        except Exception as exc:
+            logger.error("Resume generation API call failed: %s", exc)
+            return "", True
+
+        original_words = _count_words(original)
+        threshold = max(int(original_words * RESUME_MIN_RATIO), 1)
+
+        # Retry once with a continuation instruction if the output looks truncated.
+        if _count_words(output) < threshold:
+            logger.warning(
+                "Tailored resume looked truncated (%d words < %d threshold); retrying once.",
+                _count_words(output), threshold,
+            )
+            try:
+                continuation = await self._chat_text(
+                    messages
+                    + [
+                        {"role": "assistant", "content": output},
+                        {
+                            "role": "user",
+                            "content": (
+                                "Your output was incomplete. Continue from the last section "
+                                "you wrote and complete the full resume."
+                            ),
+                        },
+                    ],
+                    RESUME_MAX_TOKENS,
+                )
+                combined = (output + "\n" + (continuation or "")).strip()
+                if _count_words(combined) > _count_words(output):
+                    output = combined
+            except Exception as exc:
+                logger.warning("Resume continuation retry failed: %s", exc)
+
+        low_confidence = _count_words(output) < threshold
+        if low_confidence:
+            logger.warning(
+                "Tailored resume still short after retry (%d words < %d). Saving for review.",
+                _count_words(output), threshold,
+            )
+        return output, low_confidence

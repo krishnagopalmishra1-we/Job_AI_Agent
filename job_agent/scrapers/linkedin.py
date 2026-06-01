@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import random
+import re
 import urllib.parse
 from datetime import datetime
 
@@ -10,6 +11,7 @@ from playwright.async_api import async_playwright
 
 from ..config import settings, load_runtime_search_config
 from ..schemas import JobRecord
+from ..session_manager import ensure_authenticated, prepare_platform_session
 from ..stealth import apply_stealth, random_user_agent, random_viewport
 from .base import JobScraper
 
@@ -42,10 +44,10 @@ class LinkedInScraper(JobScraper):
         )
 
         async with async_playwright() as p:
-            settings.playwright_profile_dir.mkdir(parents=True, exist_ok=True)
+            profile_dir = prepare_platform_session(self.source)
             viewport = random_viewport()
             context = await p.chromium.launch_persistent_context(
-                user_data_dir=str(settings.playwright_profile_dir),
+                user_data_dir=str(profile_dir),
                 headless=settings.run_headless,
                 user_agent=random_user_agent(),
                 viewport=viewport,
@@ -57,6 +59,15 @@ class LinkedInScraper(JobScraper):
                 ],
             )
             await apply_stealth(context)
+
+            # Bug 1: verify the LinkedIn session before scraping. On expiry, skip
+            # this platform — do not crash and do not return misleading results.
+            healthy, detail = await ensure_authenticated(context, self.source)
+            if not healthy:
+                logger.error("Skipping LinkedIn scrape — %s", detail)
+                await context.close()
+                return jobs
+
             page = context.pages[0] if context.pages else await context.new_page()
 
             for kw_batch in keyword_batches:
@@ -195,6 +206,3 @@ def _build_keyword_batches(keywords: list[str], batch_size: int = 3) -> list[lis
     for i in range(0, len(clean), batch_size):
         out.append(clean[i:i + batch_size])
     return out or [["ITSM Manager"]]
-
-
-import re
