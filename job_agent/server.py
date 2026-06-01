@@ -30,14 +30,23 @@ from job_agent.orchestrator import (
     get_unanswered_form_questions,
     save_form_answers,
     refresh_pending_job_metadata,
+    reset_stale_applying,
 )
 from job_agent.config import settings, load_runtime_search_config
+
+import logging
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Job Agent API")
 
 # Ensure DB schema is up to date before serving any endpoints.
 Base.metadata.create_all(bind=engine)
 run_migrations()
+
+# Recover any jobs left stuck mid-apply by a previous crash/restart (Phase 2).
+_recovered = reset_stale_applying()
+if _recovered:
+    logger.warning("Reset %d job(s) stuck in APPLYING back to APPROVED on startup.", _recovered)
 
 import os
 static_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "static")
@@ -49,7 +58,12 @@ def serve_index():
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], # Since it's a local UI, allow all
+    # Local-only UI: restrict to localhost origins instead of "*". A wildcard with
+    # credentials is both invalid per the CORS spec and a security risk (Phase 2).
+    allow_origins=[
+        "http://127.0.0.1:8001", "http://localhost:8001",
+        "http://127.0.0.1:8000", "http://localhost:8000",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -261,7 +275,10 @@ def get_stats():
         }
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    # Bind to localhost only. This dashboard has NO authentication and can submit
+    # job applications, so it must never listen on 0.0.0.0 (Phase 2). For remote
+    # access use an SSH tunnel or put an authenticating reverse proxy in front.
+    uvicorn.run(app, host="127.0.0.1", port=8000)
 
 
 def _load_default_resume_text() -> str:

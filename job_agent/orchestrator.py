@@ -354,6 +354,20 @@ def get_manual_application_queue() -> list[dict]:
             } for j in jobs
         ]
 
+def reset_stale_applying() -> int:
+    """Recover jobs left in APPLYING by a crash/restart mid-application (Phase 2).
+
+    Without this, an interrupted apply would strand a job in APPLYING — invisible
+    in both the inbox and the manual queue. Reset them to APPROVED so they remain
+    actionable. Returns the number of jobs reset.
+    """
+    with get_session() as session:
+        stale = session.scalars(select(Job).where(Job.status == JobStatus.APPLYING)).all()
+        for job in stale:
+            job.status = JobStatus.APPROVED
+        return len(stale)
+
+
 def reject_job(job_id: int) -> bool:
     with get_session() as session:
         job = session.get(Job, job_id)
