@@ -10,6 +10,10 @@ venv/
 
 # Local runtime data
 job_agent.db
+job_agent.db-wal
+job_agent.db-shm
+*.db-wal
+*.db-shm
 playwright_profile/
 sessions/
 resumes/

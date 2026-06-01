@@ -25,6 +25,9 @@ from job_agent.orchestrator import (
     execute_application,
     get_pending_jobs,
     get_manual_application_queue,
+    get_applied_jobs,
+    record_outcome,
+    get_success_rate,
     reject_job,
     mark_external_apply,
     get_unanswered_form_questions,
@@ -32,7 +35,7 @@ from job_agent.orchestrator import (
     refresh_pending_job_metadata,
     reset_stale_applying,
 )
-from job_agent.config import settings, load_runtime_search_config
+from job_agent.config import settings, load_runtime_search_config, candidate_resume_basename
 
 import logging
 logger = logging.getLogger(__name__)
@@ -112,11 +115,50 @@ def session_status():
     expired = [p for p, info in data.items() if info.get("status") == "EXPIRED"]
     return {"status": "success", "data": data, "expired": expired}
 
+
+@app.get("/api/applied")
+def applied_jobs():
+    """Applied jobs + their recorded outcome, for the learning loop (audit #3)."""
+    return {"status": "success", "data": get_applied_jobs(), "success_rate": get_success_rate()}
+
+
+class OutcomeRequest(BaseModel):
+    outcome: str
+
+
+@app.post("/api/outcome/{job_id}")
+def set_outcome(job_id: int, req: OutcomeRequest):
+    """Record an applied job's outcome (interview/offer/rejected/...) (audit #3)."""
+    if record_outcome(job_id, req.outcome):
+        return {"status": "success", "message": "Outcome recorded"}
+    raise HTTPException(status_code=400, detail="Could not record outcome (no submitted application or invalid value).")
+
+async def _run_discovery_bg() -> None:
+    """Run discovery in-process and update agent status (audit #2)."""
+    _agent_status.update(phase="discovering", message="Scraping LinkedIn & Naukri…", current_job=None)
+    try:
+        count = await discover_jobs()
+        _agent_status.update(
+            phase="idle",
+            message=f"Discovery done. {count} new jobs added.",
+            last_discover_count=count,
+        )
+    except Exception as exc:
+        logger.exception("Background discovery failed: %s", exc)
+        _agent_status.update(phase="idle", message=f"Discovery error: {exc}")
+
+
 @app.post("/api/discover")
 async def trigger_discovery():
-    """Trigger the scraper and AI scoring engine to find new jobs."""
-    import subprocess
-    subprocess.Popen([sys.executable, "-m", "job_agent.cli_runner", "discover"])
+    """Start discovery as an in-process background task.
+
+    audit #2: previously spawned a SEPARATE process (subprocess) that wrote the
+    same SQLite file as the server, risking 'database is locked'. Now it runs in
+    this event loop, so there is a single writer.
+    """
+    if _agent_status.get("phase") == "discovering":
+        return {"status": "success", "message": "Discovery already running"}
+    asyncio.create_task(_run_discovery_bg())
     return {"status": "success", "message": "Discovery started in background"}
 
 
@@ -201,7 +243,7 @@ def download_tailored_resume(job_id: int, fmt: str, background_tasks: Background
     if not resume_text:
         raise HTTPException(status_code=404, detail="No resume text available for export.")
 
-    files = build_upload_resume_files("Krishna_Mishra_Resume", resume_text)
+    files = build_upload_resume_files(candidate_resume_basename(), resume_text)
     if not files:
         raise HTTPException(status_code=500, detail="Could not generate resume files.")
 
@@ -271,7 +313,8 @@ def get_stats():
             "filtered_today": filtered_today,
             "inbox_count": inbox_count,
             "manual_count": manual_count,
-            "applied_today": applied_today
+            "applied_today": applied_today,
+            "success_rate": round(get_success_rate(), 1),  # audit #3
         }
 
 if __name__ == "__main__":

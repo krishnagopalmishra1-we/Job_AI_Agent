@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sys
 
 if sys.platform == "win32":
@@ -13,11 +14,13 @@ from job_agent.orchestrator import discover_jobs, execute_application, get_pendi
 logger = logging.getLogger("test_agent")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Configurable flags
-RUN_DISCOVERY = True          # Set False to skip scraping and use existing inbox
+# Configurable flags. audit #17: this is a LIVE integration script, not a unit
+# test — the apply steps SUBMIT REAL APPLICATIONS. They are OFF by default and
+# must be opted into explicitly. Unit tests live in ./tests (run with pytest).
+RUN_DISCOVERY = os.getenv("TEST_RUN_DISCOVERY", "false").lower() == "true"
 MAX_DISPLAY_JOBS = 10         # Jobs to show in inbox preview
-TEST_LINKEDIN_APPLY = True    # Try one LinkedIn Easy Apply
-TEST_NAUKRI_APPLY = True      # Try one Naukri Direct Apply
+TEST_LINKEDIN_APPLY = os.getenv("TEST_LIVE_APPLY", "false").lower() == "true"
+TEST_NAUKRI_APPLY = os.getenv("TEST_LIVE_APPLY", "false").lower() == "true"
 TEST_MESSAGE = (
     "Hi, I came across this opportunity and believe my 10+ years of experience "
     "in IT Service Management / Incident Management makes me a strong fit. "

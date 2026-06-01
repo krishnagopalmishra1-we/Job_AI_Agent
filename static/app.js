@@ -12,6 +12,7 @@ document.querySelectorAll('.nav-btn').forEach(btn => {
         document.getElementById(el.dataset.target).classList.add('active');
 
         if (el.dataset.target === 'manual') loadManualQueue();
+        if (el.dataset.target === 'applied') loadApplied();
         if (el.dataset.target === 'dashboard') { loadConfig(); loadStats(); }
     });
 });
@@ -52,10 +53,66 @@ async function loadStats() {
         document.getElementById('stat-applied').innerText = data.applied_today;
         const manualEl = document.getElementById('stat-manual');
         if (manualEl) manualEl.innerText = data.manual_count || 0;
+        const successEl = document.getElementById('stat-success');
+        if (successEl) successEl.innerText = `${(data.success_rate || 0).toFixed ? data.success_rate.toFixed(1) : data.success_rate}%`;
         updateManualBadge(data.manual_count || 0);
     } catch (err) {
         console.error('Stats Error:', err);
     }
+}
+
+// Applied jobs + outcome recording (audit #3) ────────────────────────────────
+const OUTCOME_OPTIONS = ['pending', 'interview', 'offer', 'rejected', 'no_response'];
+
+async function loadApplied() {
+    try {
+        const res = await fetch('/api/applied');
+        const data = await res.json();
+        renderApplied(data.data || []);
+    } catch (err) {
+        console.error(err);
+        document.getElementById('applied-list').innerHTML =
+            `<div class="loading">Failed to load applied jobs</div>`;
+    }
+}
+
+function renderApplied(jobs) {
+    const container = document.getElementById('applied-list');
+    if (!jobs.length) {
+        container.innerHTML = `<div class="loading">No applied jobs yet.</div>`;
+        return;
+    }
+    container.innerHTML = '';
+    jobs.forEach(job => {
+        const card = document.createElement('div');
+        card.className = 'job-card manual-card';
+        const opts = OUTCOME_OPTIONS.map(o =>
+            `<option value="${o}" ${o === (job.outcome || 'pending') ? 'selected' : ''}>${o}</option>`).join('');
+        const loc = job.location ? ` · ${job.location}` : '';
+        card.innerHTML = `
+            <h3>${job.title}</h3>
+            <div class="company">${job.company}${loc}</div>
+            <div class="score">${(job.match_score || 0).toFixed(1)}% Match</div>
+            <div class="manual-actions">
+                <label style="font-size:13px;color:var(--text-dim);align-self:center;">Outcome:</label>
+                <select class="outcome-select btn neutral" data-id="${job.id}">${opts}</select>
+            </div>
+        `;
+        container.appendChild(card);
+    });
+    container.querySelectorAll('.outcome-select').forEach(sel => {
+        sel.addEventListener('change', async (e) => {
+            const id = e.currentTarget.dataset.id;
+            try {
+                await fetch(`/api/outcome/${id}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ outcome: e.currentTarget.value })
+                });
+                loadStats();
+            } catch (err) { console.error(err); }
+        });
+    });
 }
 
 function updateManualBadge(n) {
@@ -165,7 +222,7 @@ function renderJobs(jobs) {
 
         card.innerHTML = `
             <h3>${job.title}</h3>
-            <div class="company">${job.company}</div>
+            <div class="company">${job.company}${job.location ? ' · ' + job.location : ''}</div>
             <div style="font-size: 0.75rem; margin: 8px 0; display: flex; align-items: center; gap: 8px;">
                 <span style="background: ${badgeColor}; color: white; padding: 3px 6px; border-radius: 4px; font-weight: 500;">
                     ${badgeText}
