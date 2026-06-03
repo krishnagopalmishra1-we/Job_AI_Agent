@@ -101,7 +101,7 @@ Return ONLY strict JSON with keys:
 requirements (string: the role's key requirements),
 matched_skills (array of strings the candidate genuinely has),
 missing_skills (array of strings the role wants but the candidate lacks),
-match_score (number 0-100), rationale (string), recruiter_message (string),
+match_score (number 0-100), rationale (string), cover_note (string),
 is_relevant (boolean).
 
 Candidate Profile Highlights:
@@ -115,8 +115,14 @@ Company: {job.company}
 Job description:
 {job.description[:6000]}
 
-The recruiter_message must be a concise, professional outreach note (<= 1200 chars)
-referencing the candidate's genuine, existing experience only. Do not fabricate.
+cover_note: write it in the FIRST PERSON AS THE CANDIDATE applying for THIS role
+(use "I" / "my"), addressed to the hiring team / recruiter. It is the candidate's
+short application/outreach note (<= 1200 chars) expressing genuine interest in this
+specific role and briefly why their real experience fits. Do NOT write it as a
+recruiter addressing or evaluating the candidate (no "I see that you have...",
+no "your experience positions you well"). Reference only the candidate's genuine,
+existing experience — do not fabricate. End with a brief sign-off using the
+candidate's name from the resume.
         """
         result = await self._chat_json(prompt)
         matched = result.get("matched_skills") or []
@@ -138,8 +144,9 @@ referencing the candidate's genuine, existing experience only. Do not fabricate.
             requirements=result.get("requirements", ""),
             match_score=_safe_score(result.get("match_score", 0)),
             rationale=rationale,
+            # cover_note is the new, unambiguous key; fall back to the old name.
             tailored_resume="",  # filled later by generate_tailored_resume
-            recruiter_message=result.get("recruiter_message", ""),
+            recruiter_message=(result.get("cover_note") or result.get("recruiter_message") or ""),
             created_at=datetime.utcnow(),
         )
 
