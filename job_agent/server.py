@@ -35,7 +35,7 @@ from job_agent.orchestrator import (
     refresh_pending_job_metadata,
     reset_stale_applying,
 )
-from job_agent.config import settings, load_runtime_search_config, candidate_resume_basename
+from job_agent.config import settings, load_runtime_search_config, candidate_resume_basename, load_resume_text
 
 import logging
 logger = logging.getLogger(__name__)
@@ -333,13 +333,9 @@ if __name__ == "__main__":
 
 
 def _load_default_resume_text() -> str:
-    """Fallback text source from RESUME_PATH (commonly resume.txt)."""
-    try:
-        if settings.resume_path.exists():
-            return settings.resume_path.read_text(encoding="utf-8", errors="ignore").strip()
-    except Exception:
-        return ""
-    return ""
+    """Fallback text source from RESUME_PATH (commonly resume.txt), with the
+    instructional '#' comment lines stripped so they don't appear in the PDF."""
+    return load_resume_text()
 
 
 def _cleanup_generated_resume_files(paths: list) -> None:
