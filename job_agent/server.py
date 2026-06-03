@@ -188,6 +188,14 @@ async def refresh_inbox_metadata():
 @app.post("/api/execute/{job_id}")
 async def approve_and_execute(job_id: int, req: ExecuteRequest):
     """Approve a job and execute the application process."""
+    # Discovery and apply share the per-platform browser session profile; running
+    # both at once locks the profile and the apply fails. Block until discovery ends.
+    if _agent_status.get("phase") == "discovering":
+        return {
+            "status": "failed",
+            "message": "Discovery is still running — wait for it to finish, then apply.",
+            "details": {"status": "busy", "reason": "discovery_running"},
+        }
     _agent_status.update(phase="applying", message=f"Applying to job #{job_id}…", current_job=job_id)
     try:
         result = await execute_application(job_id, req.message)
