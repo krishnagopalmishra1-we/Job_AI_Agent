@@ -42,6 +42,15 @@ def _count_words(text: str) -> int:
     return len([w for w in re.split(r"\s+", (text or "").strip()) if w])
 
 
+def _strip_code_fences(text: str) -> str:
+    """Remove a surrounding Markdown code fence (```lang ... ```) the model may add."""
+    s = (text or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```[A-Za-z0-9_-]*\s*\n?", "", s)
+        s = re.sub(r"\n?```\s*$", "", s)
+    return s.strip()
+
+
 def _safe_score(value) -> float:
     """Parse the model's match_score defensively (audit #4): tolerate strings,
     '85%', missing/garbage values, and clamp to 0-100."""
@@ -215,6 +224,7 @@ candidate's name from the resume.
             except Exception as exc:
                 logger.warning("Resume continuation retry failed: %s", exc)
 
+        output = _strip_code_fences(output)
         low_confidence = _count_words(output) < threshold
         if low_confidence:
             logger.warning(
