@@ -20,6 +20,7 @@ share one user_data_dir simultaneously.
 
 import logging
 import shutil
+import tempfile
 from pathlib import Path
 
 from playwright.async_api import BrowserContext
@@ -110,6 +111,30 @@ def prepare_platform_session(platform: str) -> Path:
     except Exception:
         pass
     return profile_dir
+
+
+def clone_session_to_temp(platform: str) -> Path | None:
+    """Copy the platform's logged-in profile into a throwaway temp dir.
+
+    The application executor launches on this COPY so it never locks (or is
+    blocked by) the canonical ./sessions/<platform> profile that scrapers/login
+    use — fixing the recurring 'Target page, context or browser has been closed'
+    (locked user_data_dir) failures. Cookies/localStorage are copied, so the temp
+    profile is still logged in. Caches + lock files are skipped. Returns the temp
+    path, or None if the copy failed (caller falls back to the canonical dir).
+    """
+    canonical = prepare_platform_session(platform)
+    try:
+        temp_dir = Path(tempfile.mkdtemp(prefix=f"apply_{platform}_"))
+        shutil.copytree(
+            canonical, temp_dir,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns(*_PROFILE_COPY_IGNORE),
+        )
+        return temp_dir
+    except Exception as exc:
+        logger.warning("Could not clone %s session to temp (%s); using canonical dir.", platform, exc)
+        return None
 
 
 # --------------------------------------------------------------------------- #

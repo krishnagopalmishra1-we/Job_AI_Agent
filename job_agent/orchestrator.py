@@ -10,7 +10,7 @@ from playwright.async_api import async_playwright
 from sqlalchemy import select
 
 from .ai_service import AIService
-from .config import settings
+from .config import settings, load_resume_text
 from .db import get_session, run_migrations
 from .decision import decide
 from .executor import ApplicationExecutor
@@ -37,9 +37,7 @@ async def discover_jobs() -> int:
     run_migrations()  # adds any missing columns to existing DB
     ai_service = AIService()
 
-    resume_content = ""
-    if settings.resume_path.exists():
-        resume_content = settings.resume_path.read_text(encoding="utf-8").strip()
+    resume_content = load_resume_text()  # strips '#' comment lines
     if not resume_content:
         logger.warning(
             "Resume file %s is empty/missing — tailored resumes will be limited.",

@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import random
 import re
+import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,7 @@ from playwright.async_api import BrowserContext, Page, async_playwright
 from .config import candidate_resume_basename, load_runtime_search_config, settings
 from .portals import is_external_portal, matched_portal
 from .resume_export import build_upload_resume_files
-from .session_manager import ensure_authenticated, prepare_platform_session
+from .session_manager import clone_session_to_temp, ensure_authenticated, prepare_platform_session
 from .stealth import apply_stealth, stable_fingerprint
 
 logger = logging.getLogger(__name__)
@@ -38,12 +39,16 @@ class ApplicationExecutor:
         self._playwright = None
         self._context: BrowserContext | None = None
         self._platform: str = "linkedin"
+        self._temp_profile: Path | None = None
 
     async def start(self, platform: str = "linkedin") -> None:
-        # Bug 1: use the dedicated per-platform persistent profile so the login
-        # session survives between runs (migrating the legacy profile if needed).
         self._platform = (platform or "linkedin").strip().lower()
-        profile_dir = prepare_platform_session(self._platform)
+        # Apply on a THROWAWAY COPY of the logged-in session so we never lock (or
+        # get blocked by) the canonical ./sessions/<platform> profile used by
+        # scrapers/login — fixes the recurring 'browser has been closed' (locked
+        # user_data_dir) errors. Falls back to canonical if the copy fails.
+        self._temp_profile = clone_session_to_temp(self._platform)
+        profile_dir = self._temp_profile or prepare_platform_session(self._platform)
         fp = stable_fingerprint(self._platform)  # stable device per session (anti-logout)
         self._playwright = await async_playwright().start()
         self._context = await self._playwright.chromium.launch_persistent_context(
@@ -66,9 +71,18 @@ class ApplicationExecutor:
 
     async def stop(self) -> None:
         if self._context:
-            await self._context.close()
+            try:
+                await self._context.close()
+            except Exception:
+                pass
         if self._playwright:
-            await self._playwright.stop()
+            try:
+                await self._playwright.stop()
+            except Exception:
+                pass
+        if self._temp_profile:
+            shutil.rmtree(self._temp_profile, ignore_errors=True)
+            self._temp_profile = None
         logger.info("Executor browser context closed")
 
     # ---------------------------------------------------------------------- #

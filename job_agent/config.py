@@ -70,6 +70,20 @@ settings = Settings()
 SUPPORTED_PLATFORMS = ("linkedin", "naukri")
 
 
+def load_resume_text() -> str:
+    """Read resume.txt for AI tailoring / fallback, dropping the instructional
+    comment lines (lines starting with '#') so they never leak into a generated
+    resume PDF/DOCX. Returns '' if the file is missing."""
+    try:
+        if not settings.resume_path.exists():
+            return ""
+        lines = settings.resume_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        kept = [ln for ln in lines if not ln.lstrip().startswith("#")]
+        return "\n".join(kept).strip()
+    except Exception:
+        return ""
+
+
 def candidate_resume_basename() -> str:
     """Filename stem for generated resume files (audit #12).
 
