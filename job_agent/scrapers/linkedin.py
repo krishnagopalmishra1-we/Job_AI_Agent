@@ -13,7 +13,7 @@ from ..config import settings, load_runtime_search_config
 from ..schemas import JobRecord
 from ..selectors import LINKEDIN as SEL, looks_like_challenge
 from ..session_manager import ensure_authenticated, prepare_platform_session, record_session_event
-from ..stealth import apply_stealth, random_user_agent, random_viewport
+from ..stealth import apply_stealth, stable_fingerprint
 from .base import JobScraper
 
 logger = logging.getLogger(__name__)
@@ -40,12 +40,12 @@ class LinkedInScraper(JobScraper):
 
         async with async_playwright() as p:
             profile_dir = prepare_platform_session(self.source)
-            viewport = random_viewport()
+            fp = stable_fingerprint(self.source)  # stable device per session (anti-logout)
             context = await p.chromium.launch_persistent_context(
                 user_data_dir=str(profile_dir),
                 headless=settings.run_headless,
-                user_agent=random_user_agent(),
-                viewport=viewport,
+                user_agent=fp["user_agent"],
+                viewport=fp["viewport"],
                 locale="en-US",
                 timezone_id="Asia/Kolkata",
                 args=[

@@ -6,6 +6,7 @@ from playwright.async_api import async_playwright
 
 from job_agent.config import settings
 from job_agent.session_manager import prepare_platform_session
+from job_agent.stealth import apply_stealth, stable_fingerprint
 
 LOGIN_URLS = {
     "linkedin": "https://www.linkedin.com/login",
@@ -26,11 +27,20 @@ async def login_platform(platform: str) -> None:
     print("Log in, then CLOSE the browser window when you're done.")
     print("---------------------------------------------------------")
 
+    # Use the SAME stable fingerprint the scrapers/executor will use, so the
+    # login cookie is bound to a consistent device (prevents re-verification).
+    fp = stable_fingerprint(platform)
     async with async_playwright() as p:
         context = await p.chromium.launch_persistent_context(
             user_data_dir=str(profile_dir),
             headless=False,  # explicitly visible so the user can log in
+            user_agent=fp["user_agent"],
+            viewport=fp["viewport"],
+            locale="en-US",
+            timezone_id="Asia/Kolkata",
+            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
         )
+        await apply_stealth(context)
         page = context.pages[0] if context.pages else await context.new_page()
         await page.goto(url)
 
