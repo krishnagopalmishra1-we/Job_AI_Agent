@@ -13,7 +13,7 @@ from .config import candidate_resume_basename, load_runtime_search_config, setti
 from .portals import is_external_portal, matched_portal
 from .resume_export import build_upload_resume_files
 from .session_manager import ensure_authenticated, prepare_platform_session
-from .stealth import apply_stealth, random_user_agent, random_viewport
+from .stealth import apply_stealth, stable_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -44,12 +44,13 @@ class ApplicationExecutor:
         # session survives between runs (migrating the legacy profile if needed).
         self._platform = (platform or "linkedin").strip().lower()
         profile_dir = prepare_platform_session(self._platform)
+        fp = stable_fingerprint(self._platform)  # stable device per session (anti-logout)
         self._playwright = await async_playwright().start()
         self._context = await self._playwright.chromium.launch_persistent_context(
             user_data_dir=str(profile_dir),
             headless=settings.run_headless,
-            user_agent=random_user_agent(),
-            viewport=random_viewport(),
+            user_agent=fp["user_agent"],
+            viewport=fp["viewport"],
             locale="en-US",
             timezone_id="Asia/Kolkata",
             args=[

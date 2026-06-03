@@ -16,8 +16,14 @@ the session from a real Chrome user:
   - Viewport                 → randomised from common desktop sizes
 """
 
+import json
+import logging
 import random
+from pathlib import Path
+
 from playwright.async_api import BrowserContext
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Stealth init script – injected into EVERY page before any JS runs
@@ -122,6 +128,43 @@ def random_user_agent() -> str:
 
 def random_viewport() -> dict:
     return random.choice(_VIEWPORTS)
+
+
+def stable_fingerprint(platform: str) -> dict:
+    """Return a STABLE {user_agent, viewport} for this platform's login session.
+
+    The saved login cookie must always travel with the same "device", otherwise
+    LinkedIn/Naukri see the session token jumping between browsers/screen sizes
+    and trigger a "new sign-in, verify it's you" checkpoint that logs us out.
+
+    The fingerprint is generated once and persisted in the session profile dir,
+    then reused by login_setup, the scrapers, and the executor — so login and
+    every subsequent run present an identical, consistent device.
+    """
+    from .config import platform_profile_dir  # local import avoids any import cycle
+
+    profile_dir = platform_profile_dir(platform)
+    try:
+        profile_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    fp_path = profile_dir / "fingerprint.json"
+
+    if fp_path.exists():
+        try:
+            data = json.loads(fp_path.read_text(encoding="utf-8"))
+            if data.get("user_agent") and isinstance(data.get("viewport"), dict):
+                return data
+        except Exception as exc:
+            logger.debug("Could not read fingerprint for %s: %s", platform, exc)
+
+    data = {"user_agent": random.choice(_USER_AGENTS), "viewport": random.choice(_VIEWPORTS)}
+    try:
+        fp_path.write_text(json.dumps(data), encoding="utf-8")
+        logger.info("Generated stable browser fingerprint for %s session.", platform)
+    except Exception as exc:
+        logger.debug("Could not persist fingerprint for %s: %s", platform, exc)
+    return data
 
 
 async def apply_stealth(context: BrowserContext) -> None:
