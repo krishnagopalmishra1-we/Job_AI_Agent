@@ -101,7 +101,7 @@ async def discover_jobs() -> int:
                         # developer's full original content.
                         scored.tailored_resume = resume_content
                 logger.info(
-                    "Scored '%s' @ %s → %.0f%% match | apply=%s | resume_words=%d",
+                    "Scored '%s' @ %s -> %.0f%% match | apply=%s | resume_words=%d",
                     scored.title, scored.company, scored.match_score, decision.should_apply,
                     len((scored.tailored_resume or "").split()),
                 )
@@ -206,8 +206,11 @@ async def execute_application(job_id: int, api_recruiter_message: str) -> dict:
         logger.debug("Answer book has %d entries", len(answer_book))
 
     executor = ApplicationExecutor()
-    await executor.start(platform)
     try:
+        # start() is INSIDE the try: launching the browser can fail (e.g. the
+        # per-platform session profile is locked by another Chromium / a running
+        # discovery), and that must surface as a clean FAILED, not an HTTP 500.
+        await executor.start(platform)
         result = await executor.apply(
             job_link,
             effective_message,
@@ -284,14 +287,27 @@ async def execute_application(job_id: int, api_recruiter_message: str) -> dict:
 
     except Exception as exc:
         logger.exception("execute_application raised for job %d: %s", job_id, exc)
+        # A locked session profile (another Chromium / a running discovery is using
+        # ./sessions/<platform>) shows up as a browser "closed"/launch error.
+        lower = str(exc).lower()
+        if "closed" in lower or "launch" in lower or "user data" in lower or "singleton" in lower:
+            message = (
+                "Couldn't open the browser session — it's likely already in use. "
+                "Close any other Chromium windows for this profile and make sure discovery "
+                "isn't running, then retry."
+            )
+        else:
+            message = f"Execution failed: {exc}"
         with get_session() as session:
             job = session.get(Job, job_id)
             if job:
-                job.status = JobStatus.FAILED
+                # Revert to APPROVED (retryable) for a transient launch/lock error;
+                # mark FAILED for genuine apply-flow errors.
+                job.status = JobStatus.APPROVED if message != f"Execution failed: {exc}" else JobStatus.FAILED
             session.add(Application(
                 job_id=job_id,
                 status="failed",
-                recruiter_message=f"Error: {exc}",
+                recruiter_message=message,
                 tailored_resume="",
                 outcome="exception",
                 error_detail=str(exc),
@@ -299,7 +315,7 @@ async def execute_application(job_id: int, api_recruiter_message: str) -> dict:
             session.commit()
         return {
             "ok": False, "status": "failed", "reason": "exception",
-            "message": f"Execution failed: {exc}", "unanswered_questions": [], "redirect_url": job_link,
+            "message": message, "unanswered_questions": [], "redirect_url": job_link,
         }
     finally:
         await executor.stop()
