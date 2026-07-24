@@ -3,178 +3,267 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Job Agent | AI Approval Inbox</title>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <title>JobAgent | AI Application Dashboard</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" crossorigin="anonymous" referrerpolicy="no-referrer">
     <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-    <div class="sidebar">
-        <h1 class="logo">JOB<span>AGENT</span></h1>
-        
-        <div class="menu">
-            <button class="nav-btn active" data-target="inbox">Approval Inbox</button>
-            <button class="nav-btn" data-target="manual">Manual Queue <span id="manual-badge" class="nav-badge" style="display:none;">0</span></button>
-            <button class="nav-btn" data-target="applied">Applied &amp; Outcomes</button>
-            <button class="nav-btn" data-target="dashboard">Dashboard Metrics</button>
-            <button class="nav-btn" id="discoverBtn">Scan & Discover</button>
-            <button class="nav-btn" id="discoverNowBtn">Rescan Now (.env)</button>
-            <button class="nav-btn" id="refreshMetaBtn">Refresh Inbox Dates</button>
-        </div>
 
-        <div class="status-indicator" id="agent-status-bar">
-            <span class="dot" id="agent-status-dot"></span>
-            <span id="agent-status-text">Ready</span>
+<!-- ── SIDEBAR ───────────────────────────────────────────────────────────── -->
+<aside class="sidebar">
+    <div class="sidebar-logo">
+        <div class="logo-icon">JA</div>
+        <div class="logo-text">Job<span>Agent</span></div>
+    </div>
+
+    <div class="sidebar-group-label">Workspace</div>
+    <nav class="menu">
+        <button class="nav-btn active" data-target="inbox">
+            <i class="fa-solid fa-inbox"></i>
+            <span>Approval Inbox</span>
+        </button>
+        <button class="nav-btn" data-target="manual">
+            <i class="fa-solid fa-list-check"></i>
+            <span>Manual Queue</span>
+            <span id="manual-badge" class="nav-badge" style="display:none;">0</span>
+        </button>
+        <button class="nav-btn" data-target="applied">
+            <i class="fa-solid fa-circle-check"></i>
+            <span>Applied &amp; Outcomes</span>
+        </button>
+        <button class="nav-btn" data-target="dashboard">
+            <i class="fa-solid fa-chart-bar"></i>
+            <span>Dashboard</span>
+        </button>
+    </nav>
+
+    <div class="sidebar-group-label">Actions</div>
+    <div class="menu">
+        <button class="nav-btn action-btn" id="discoverBtn">
+            <i class="fa-solid fa-magnifying-glass"></i>
+            <span>Scan &amp; Discover</span>
+        </button>
+        <button class="nav-btn action-btn" id="discoverNowBtn">
+            <i class="fa-solid fa-rotate"></i>
+            <span>Rescan Now (.env)</span>
+        </button>
+        <button class="nav-btn action-btn" id="refreshMetaBtn">
+            <i class="fa-solid fa-clock-rotate-left"></i>
+            <span>Refresh Inbox Dates</span>
+        </button>
+    </div>
+
+    <div class="status-indicator" id="agent-status-bar">
+        <span class="dot" id="agent-status-dot"></span>
+        <span id="agent-status-text">Ready</span>
+    </div>
+</aside>
+
+<!-- ── MAIN CONTENT ──────────────────────────────────────────────────────── -->
+<main class="main-content">
+
+    <div id="session-alert" class="session-alert" style="display:none;"></div>
+
+    <!-- INBOX -->
+    <div id="inbox" class="page active">
+        <div class="page-header">
+            <div>
+                <h2>Approval Inbox</h2>
+                <p>AI-curated jobs waiting for your review before submission.</p>
+            </div>
+        </div>
+        <div id="job-list" class="job-list">
+            <div class="empty-state"><i class="fa-solid fa-spinner fa-spin"></i><span>Loading queued jobs&hellip;</span></div>
         </div>
     </div>
 
-    <div class="main-content">
-        <!-- SESSION EXPIRY ALERT (Bug 1) -->
-        <div id="session-alert" class="session-alert" style="display:none;"></div>
-
-        <!-- INBOX PAGE -->
-        <div id="inbox" class="page active">
-            <header>
-                <h2>Pending Approvals</h2>
-                <p>Review the AI-generated applications before submission.</p>
-            </header>
-            
-            <div id="job-list" class="job-list">
-                <!-- Javascript will inject job cards here -->
-                <div class="loading">Loading queued jobs...</div>
-            </div>
-        </div>
-        
-        <!-- DASHBOARD PAGE -->
-        <div id="dashboard" class="page">
-            <header>
-                <h2>Live Configurations</h2>
-            </header>
-            
-            <div class="metrics-grid">
-                <div class="metric-card">
-                    <h3>Search Query</h3>
-                    <p id="conf-keywords">---</p>
-                </div>
-                <div class="metric-card">
-                    <h3>Location</h3>
-                    <p id="conf-location">---</p>
-                </div>
-                <div class="metric-card">
-                    <h3>Headless Mode</h3>
-                    <p id="conf-headless">---</p>
-                </div>
-            </div>
-            
-            <header style="margin-top: 40px;">
-                <h2>Today's Intel Statistics</h2>
-            </header>
-            <div class="metrics-grid">
-                <div class="metric-card" style="border-top: 3px solid var(--accent);">
-                    <h3>Total Jobs Scraped</h3>
-                    <p id="stat-scraped">0</p>
-                </div>
-                <div class="metric-card" style="border-top: 3px solid var(--danger);">
-                    <h3>Irrelevant (Filtered by AI)</h3>
-                    <p id="stat-filtered">0</p>
-                </div>
-                <div class="metric-card" style="border-top: 3px solid #f59e0b;">
-                    <h3>Waiting in Inbox</h3>
-                    <p id="stat-inbox">0</p>
-                </div>
-                <div class="metric-card" style="border-top: 3px solid var(--success);">
-                    <h3>Successfully Applied</h3>
-                    <p id="stat-applied">0</p>
-                </div>
-                <div class="metric-card" style="border-top: 3px solid #6366f1;">
-                    <h3>Manual Application Queue</h3>
-                    <p id="stat-manual">0</p>
-                </div>
-                <div class="metric-card" style="border-top: 3px solid #a855f7;">
-                    <h3>Positive Outcome Rate</h3>
-                    <p id="stat-success">0%</p>
-                </div>
+    <!-- DASHBOARD -->
+    <div id="dashboard" class="page">
+        <div class="page-header">
+            <div>
+                <h2>Dashboard</h2>
+                <p>Live metrics and active configuration at a glance.</p>
             </div>
         </div>
 
-        <!-- APPLIED & OUTCOMES PAGE (audit #3) -->
-        <div id="applied" class="page">
-            <header>
-                <h2>Applied &amp; Outcomes</h2>
-                <p>Record what happened after each application. Positive outcomes feed back into future scoring.</p>
-            </header>
-            <div id="applied-list" class="job-list">
-                <div class="loading">Loading applied jobs...</div>
-            </div>
-        </div>
-
-        <!-- MANUAL APPLICATION QUEUE PAGE (Bug 3) -->
-        <div id="manual" class="page">
-            <header>
-                <h2>Manual Application Queue</h2>
-                <p>These roles apply on an external company portal. Open the portal, apply using the tailored resume, then mark them applied.</p>
-            </header>
-            <div id="manual-list" class="job-list">
-                <div class="loading">Loading manual application queue...</div>
-            </div>
-        </div>
-    </div>
-
-    <!-- MODAL FOR JOB REVIEW -->
-    <div id="reviewModal" class="modal">
-        <div class="modal-content glass">
-            <div class="modal-header">
+        <div class="section-label">Active Configuration</div>
+        <div class="config-grid">
+            <div class="config-card">
+                <div class="config-icon"><i class="fa-solid fa-magnifying-glass"></i></div>
                 <div>
-                    <h2 id="modal-title">Job Title</h2>
-                    <p id="modal-company" class="subtitle">Company</p>
+                    <div class="config-label">Search Query</div>
+                    <div class="config-value" id="conf-keywords">---</div>
                 </div>
+            </div>
+            <div class="config-card">
+                <div class="config-icon"><i class="fa-solid fa-location-dot"></i></div>
+                <div>
+                    <div class="config-label">Location</div>
+                    <div class="config-value" id="conf-location">---</div>
+                </div>
+            </div>
+            <div class="config-card">
+                <div class="config-icon"><i class="fa-solid fa-eye-slash"></i></div>
+                <div>
+                    <div class="config-label">Headless Mode</div>
+                    <div class="config-value" id="conf-headless">---</div>
+                </div>
+            </div>
+        </div>
+
+        <div class="section-label" style="margin-top:36px;">
+            Today&rsquo;s Statistics
+            <span class="section-hint">&mdash; click a card to open its view</span>
+        </div>
+        <div class="metrics-grid">
+            <div class="metric-card" data-navigate="none">
+                <div class="metric-icon" style="background:rgba(59,130,246,.12);color:#3b82f6;"><i class="fa-solid fa-database"></i></div>
+                <div class="metric-body">
+                    <div class="metric-number" id="stat-scraped">0</div>
+                    <div class="metric-label">Total Jobs Scraped</div>
+                </div>
+            </div>
+            <div class="metric-card" data-navigate="none">
+                <div class="metric-icon" style="background:rgba(239,68,68,.12);color:#ef4444;"><i class="fa-solid fa-filter-circle-xmark"></i></div>
+                <div class="metric-body">
+                    <div class="metric-number" id="stat-filtered">0</div>
+                    <div class="metric-label">Filtered by AI</div>
+                </div>
+            </div>
+            <div class="metric-card clickable" data-navigate="inbox">
+                <div class="metric-icon" style="background:rgba(245,158,11,.12);color:#f59e0b;"><i class="fa-solid fa-inbox"></i></div>
+                <div class="metric-body">
+                    <div class="metric-number" id="stat-inbox">0</div>
+                    <div class="metric-label">Waiting in Inbox</div>
+                </div>
+                <i class="fa-solid fa-arrow-right metric-arrow"></i>
+            </div>
+            <div class="metric-card clickable" data-navigate="applied">
+                <div class="metric-icon" style="background:rgba(16,185,129,.12);color:#10b981;"><i class="fa-solid fa-paper-plane"></i></div>
+                <div class="metric-body">
+                    <div class="metric-number" id="stat-applied">0</div>
+                    <div class="metric-label">Successfully Applied</div>
+                </div>
+                <i class="fa-solid fa-arrow-right metric-arrow"></i>
+            </div>
+            <div class="metric-card clickable" data-navigate="manual">
+                <div class="metric-icon" style="background:rgba(99,102,241,.12);color:#6366f1;"><i class="fa-solid fa-list-check"></i></div>
+                <div class="metric-body">
+                    <div class="metric-number" id="stat-manual">0</div>
+                    <div class="metric-label">Manual Queue</div>
+                </div>
+                <i class="fa-solid fa-arrow-right metric-arrow"></i>
+            </div>
+            <div class="metric-card clickable" data-navigate="applied">
+                <div class="metric-icon" style="background:rgba(168,85,247,.12);color:#a855f7;"><i class="fa-solid fa-trophy"></i></div>
+                <div class="metric-body">
+                    <div class="metric-number" id="stat-success">0%</div>
+                    <div class="metric-label">Positive Outcome Rate</div>
+                </div>
+                <i class="fa-solid fa-arrow-right metric-arrow"></i>
+            </div>
+        </div>
+    </div>
+
+    <!-- APPLIED & OUTCOMES -->
+    <div id="applied" class="page">
+        <div class="page-header">
+            <div>
+                <h2>Applied &amp; Outcomes</h2>
+                <p>Track what happened after each application. Positive outcomes improve future AI scoring.</p>
+            </div>
+        </div>
+        <div id="applied-list" class="job-list">
+            <div class="empty-state"><i class="fa-solid fa-spinner fa-spin"></i><span>Loading applied jobs&hellip;</span></div>
+        </div>
+    </div>
+
+    <!-- MANUAL QUEUE -->
+    <div id="manual" class="page">
+        <div class="page-header">
+            <div>
+                <h2>Manual Queue</h2>
+                <p>Apply on these company portals using your tailored resume, then mark them done.</p>
+            </div>
+        </div>
+        <div id="manual-list" class="job-list">
+            <div class="empty-state"><i class="fa-solid fa-spinner fa-spin"></i><span>Loading manual queue&hellip;</span></div>
+        </div>
+    </div>
+
+</main>
+
+<!-- ── JOB REVIEW MODAL ──────────────────────────────────────────────────── -->
+<div id="reviewModal" class="modal">
+    <div class="modal-content">
+
+        <div class="modal-header">
+            <div class="modal-title-col">
+                <div id="modal-meta-row" class="modal-meta-row"></div>
+                <h2 id="modal-title">Job Title</h2>
+                <p id="modal-company" class="modal-subtitle">Company</p>
+            </div>
+            <div class="modal-header-actions">
+                <a id="modal-view-link" href="#" target="_blank" rel="noopener" class="btn btn-ghost">
+                    <i class="fa-solid fa-arrow-up-right-from-square"></i> View Job
+                </a>
                 <div class="score-badge">Match: <span id="modal-score">0</span>%</div>
             </div>
-            
-            <div class="split-view">
-                <div class="pane">
-                    <h3>Rationale</h3>
-                    <p id="modal-rationale" class="text-sm text-dim"></p>
-                    
-                    <h3 style="margin-top:20px;">Required Skills</h3>
-                    <p id="modal-reqs" class="text-sm"></p>
-                </div>
-                <div class="pane">
-                    <h3>AI Message Output</h3>
-                    <textarea id="modal-message" rows="8"></textarea>
-                    
-                    <h3 style="margin-top:20px;">Tailored Resume Segment</h3>
-                    <div id="modal-resume" class="resume-preview text-xs"></div>
-                    <div id="portal-resume-downloads" style="display:none; margin-top:14px;">
-                        <h3 style="margin-top:0;">Company Portal Resume Files</h3>
-                        <div style="display:flex; gap:10px; flex-wrap:wrap;">
-                            <a id="downloadResumePdf" class="btn primary" href="#" download>Download PDF</a>
-                            <a id="downloadResumeDocx" class="btn secondary" href="#" download>Download DOCX</a>
-                        </div>
+        </div>
+
+        <div class="split-view">
+            <div class="pane">
+                <div class="pane-label">AI Rationale</div>
+                <p id="modal-rationale" class="text-sm text-dim"></p>
+                <div class="pane-label" style="margin-top:20px;">Required Skills</div>
+                <p id="modal-reqs" class="text-sm"></p>
+            </div>
+            <div class="pane">
+                <div class="pane-label">Cover Message</div>
+                <textarea id="modal-message" rows="8"></textarea>
+                <div class="pane-label" style="margin-top:20px;">Tailored Resume</div>
+                <div id="modal-resume" class="resume-preview"></div>
+                <div id="portal-resume-downloads" style="display:none;margin-top:14px;">
+                    <div class="pane-label">Download Resume</div>
+                    <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                        <a id="downloadResumePdf" class="btn btn-neutral" href="#" download>
+                            <i class="fa-solid fa-file-pdf"></i> PDF
+                        </a>
+                        <a id="downloadResumeDocx" class="btn btn-neutral" href="#" download>
+                            <i class="fa-solid fa-file-word"></i> DOCX
+                        </a>
                     </div>
                 </div>
             </div>
-            
-            <div class="actions">
-                <button class="btn secondary" id="rejectBtn">Reject Application</button>
-                <div style="flex:1;"></div>
-                <button class="btn cancel" id="closeModalBtn">Cancel</button>
-                <button class="btn primary" id="approveBtn">Approve & Execute</button>
-            </div>
+        </div>
 
-            <div id="answerFormPanel" style="display:none; margin-top:18px; border-top:1px solid rgba(255,255,255,0.12); padding-top:16px;">
-                <h3 style="margin:0 0 8px 0;">Additional Information Needed</h3>
-                <p style="margin:0 0 12px 0; color:#9ca3af; font-size:0.92rem;">
-                    Fill these once and the agent will save them for future applications.
-                </p>
-                <div id="answerFormFields" style="display:grid; gap:10px;"></div>
-                <div style="display:flex; gap:10px; margin-top:14px;">
-                    <button class="btn secondary" id="saveAnswersBtn" type="button">Save Answers & Retry</button>
-                    <button class="btn cancel" id="cancelAnswersBtn" type="button">Hide</button>
-                </div>
+        <div class="modal-actions">
+            <button class="btn btn-danger" id="rejectBtn">
+                <i class="fa-solid fa-xmark"></i> Reject
+            </button>
+            <div style="flex:1;"></div>
+            <button class="btn btn-ghost" id="closeModalBtn">Cancel</button>
+            <button class="btn btn-primary" id="approveBtn">
+                <i class="fa-solid fa-check"></i> Approve &amp; Execute
+            </button>
+        </div>
+
+        <div id="answerFormPanel" style="display:none;margin-top:18px;border-top:1px solid rgba(255,255,255,0.1);padding-top:18px;">
+            <div class="pane-label">Additional Information Needed</div>
+            <p style="margin:0 0 14px;color:#9ca3af;font-size:13px;line-height:1.6;">
+                Fill these once and the agent will save them for future applications.
+            </p>
+            <div id="answerFormFields" style="display:grid;gap:10px;"></div>
+            <div style="display:flex;gap:10px;margin-top:14px;">
+                <button class="btn btn-primary" id="saveAnswersBtn" type="button">Save &amp; Retry</button>
+                <button class="btn btn-ghost" id="cancelAnswersBtn" type="button">Hide</button>
             </div>
         </div>
-    </div>
 
-    <script src="/static/app.js"></script>
+    </div>
+</div>
+
+<script src="/static/app.js"></script>
 </body>
 </html>

@@ -458,6 +458,7 @@ def get_applied_jobs(limit: int = 100) -> list[dict]:
             ).first()
             out.append({
                 "id": j.id,
+                "source": j.source,
                 "title": j.title,
                 "company": j.company,
                 "location": getattr(j, "location", "") or "",
